@@ -12,7 +12,7 @@ from progress import report
 from platform_utils import physical_memory_bytes, secure_directory, support_root, venv_python
 from setup_runtime import (
     command_line_tools_status, download_asset, file_hash,
-    install_runtime, require_supported_system, runtime_asset,
+    install_runtime, optional_model_system_error, require_supported_system, runtime_asset,
 )
 
 MODEL_URL = (
@@ -67,6 +67,10 @@ def setup_status(root, profile="default"):
         supported, unavailable_reason = True, None
     except ValueError as error:
         supported, unavailable_reason = False, str(error)
+    if supported:
+        reason = optional_model_system_error()
+        if reason:
+            supported, unavailable_reason = False, reason
     config_path = selected / "semantic-config.json"
     config = _load(config_path)
     present = bool(config) and all(Path(config.get(key, "")).is_file()
@@ -148,6 +152,9 @@ def _verify_semantic(config):
 def setup_semantic(root, profile="default"):
     from semantic_search import MODEL_SHA, configure
     require_supported_system("13.3")
+    reason = optional_model_system_error()
+    if reason:
+        raise ValueError(reason)
     root = Path(root).expanduser().resolve()
     selected = _profile(root, profile)
     secure_directory(selected)

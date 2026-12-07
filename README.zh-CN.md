@@ -68,7 +68,9 @@ Agent 可以用关键词查找原词，也可以用[本地语义检索](referenc
 
 - **Windows：**支持 Windows 10/11 x64 和 Windows 11 ARM64。Agent 通过 PowerShell 5.1 配置脚本检测系统的原生架构，准备专用的 `uv` 0.13.3、原生 Python 3.13.16 和对应架构的本地模型运行程序。以 CPU 运行为基础，不要求 GPU、WSL、Homebrew、MSVC 编译工具或已有全局 Python。
 - **Mac：**基础客户端需要 macOS 13 或更新版本；指定的语义运行程序需要 macOS 13.3 或更新版本。手机连接和内置音频工具构建需要带有 Swift 5.9 或更新版本的 Xcode Command Line Tools。Agent 会检查，缺失时可启动 Apple 安装器；需要你本人完成的系统对话框仍在本机处理。首次配置脚本按需准备专用的 `uv` 和受管理的 Python，不要求已有全局 Python 或 Homebrew。
-- Linux 和 Windows 10 ARM64 暂不在支持范围内。可选本地模型另有处理器要求，配置时会分别验证。
+- **Linux：**基础客户端、手机连接、文字同步、关键词检索和可读文件导出可用，需要 Python 3.13 或更新版本（提供 `ssl` 的 TLS-PSK 客户端回调）。入口为 `sh scripts/bootstrap_linux.sh`，它只用 `venv` 建立很小的连接环境，不编译任何东西。通信密码保存在 freedesktop.org Secret Service 中，需要 `secret-tool`（软件包通常名为 `libsecret-tools`）和一个已解锁的集合，也就是本机图形会话或已解锁的密钥环。
+- Linux 上不提供**可选本地模型**：语义检索和本地转写需要预编译运行程序，而仓库只为 macOS 和 Windows 提供并校验哈希。这些能力在 Linux 上会明确报告 `optional_local_models_require_macos_or_windows`。Windows 10 ARM64 同样不在支持范围内。
+- 可选本地模型另有处理器要求，配置时会分别验证。
 - 带有「接入你的工作流」功能的 Auday iPhone 版本，iPhone 和电脑连接同一个 Wi-Fi。
 - 模型不随安装包提供，由 Agent 在所选能力的配置流程中下载、校验哈希，并确认本地可运行。
 

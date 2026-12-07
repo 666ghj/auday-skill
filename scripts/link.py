@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Windows Auday link: the existing iPhone TLS-PSK protocol, with no app changes.
+"""Auday link: the existing iPhone TLS-PSK protocol, with no app changes.
 
-Requires Python 3.13+ built with PSK and the pinned discovery dependencies.
-Protocol functions remain importable on other hosts for synthetic interop tests.
+Runs on Windows with Python 3.13+ built with TLS-PSK, and on Linux with any
+Python that exposes the same `ssl` PSK client API. macOS uses the Swift link
+instead. Protocol functions remain importable everywhere for synthetic interop
+tests.
 """
 
 import argparse
@@ -19,7 +21,7 @@ import sysconfig
 import threading
 import time
 
-from windows_credentials import CredentialError, read_secret, save_secret
+from link_secrets import CredentialError, read_secret, save_secret
 
 MAXIMUM = 2 * 1024 * 1024
 IDENTITY = "auday-workflow-link-v2"
@@ -142,7 +144,7 @@ def _address_candidates(addresses, port):
 
 def endpoint_candidates(destination, deadline):
     if destination.get("peerToPeer"):
-        raise LinkError("windows_requires_same_wifi_peer_to_peer_unavailable")
+        raise LinkError("requires_same_wifi_peer_to_peer_unavailable")
     name = destination.get("service")
     if name is not None:
         if not isinstance(name, str) or not name or len(name.encode("utf-8")) > 63 or any(ord(char) < 32 for char in name):
@@ -280,9 +282,55 @@ def request(destination, password, payload, timeout=10, resolved=None):
 
 
 def local_password():
-    """Read only from a real Windows console, never getpass's echoing fallback."""
-    if sys.platform != "win32" or sys.stdin is not sys.__stdin__ or not sys.stdin.isatty():
+    """Read the secret only from a real local terminal, never an echoing fallback."""
+    if sys.stdin is not sys.__stdin__ or not sys.stdin.isatty():
         raise LinkError("pair_requires_controlling_local_terminal")
+    if sys.platform.startswith("linux"):
+        return _local_password_posix()
+    return _local_password_windows()
+
+
+def _local_password_posix():
+    """No-echo read through termios; a redirected stdin never reaches here."""
+    import termios
+    descriptor = sys.stdin.fileno()
+    try:
+        saved = termios.tcgetattr(descriptor)
+    except termios.error:
+        raise LinkError("pair_requires_controlling_local_terminal") from None
+    print("Auday communication password (hidden): ", end="", file=sys.stderr, flush=True)
+    updated = list(saved)
+    # Python documents c_lflag as index 3 of the termios array.
+    updated[3] = saved[3] & ~getattr(termios, "ECHO", 0)
+    characters = []
+    try:
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, updated)
+        while True:
+            char = sys.stdin.read(1)
+            if not char:
+                raise LinkError("invalid_password_input")
+            if char in ("\r", "\n"):
+                break
+            if char == "\x03":
+                raise KeyboardInterrupt
+            if char in ("\x7f", "\b"):
+                if characters:
+                    characters.pop()
+            elif len(characters) < 128:
+                characters.append(char)
+            else:
+                raise LinkError("invalid_password_input")
+    finally:
+        # Restore the terminal even when the read above fails.
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
+        print(file=sys.stderr)
+    password = "".join(characters)
+    communication_key(password)
+    return password
+
+
+def _local_password_windows():
+    """Read only from a real Windows console, never getpass's echoing fallback."""
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -390,7 +438,7 @@ def main(argv=None):
                       "interpreterPlatform": sysconfig.get_platform()}
         elif args.command == "discover":
             if args.peer_to_peer:
-                raise LinkError("windows_requires_same_wifi_peer_to_peer_unavailable")
+                raise LinkError("requires_same_wifi_peer_to_peer_unavailable")
             result = discover()
         elif args.command == "request":
             value = stdin_object()

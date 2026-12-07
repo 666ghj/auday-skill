@@ -30,7 +30,7 @@ def client_command():
     if PYTHON_PEER and sys.platform != "win32":
         # Opt-in exercises the actual Windows client on a PSK-capable Mac
         # Python without pretending that the host itself is Windows.
-        return [sys.executable, "-X", "utf8", str(ROOT / "scripts/windows_link.py")]
+        return [sys.executable, "-X", "utf8", str(ROOT / "scripts/link.py")]
     if sys.platform == "win32":
         return auday.bridge_command()
     return [str(auday.bridge())]
@@ -486,7 +486,7 @@ import auday
 from auday import Auday
 config=json.loads(sys.stdin.readline())
 if sys.argv[3]=='python' and sys.platform!='win32':
-    command=[sys.executable,'-X','utf8',str(Path(sys.argv[1])/'scripts/windows_link.py')]
+    command=[sys.executable,'-X','utf8',str(Path(sys.argv[1])/'scripts/link.py')]
 elif sys.platform=='win32':
     command=auday.bridge_command()
 else:

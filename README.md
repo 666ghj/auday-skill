@@ -69,7 +69,9 @@ Your synchronized SQLite database persists after restarting the computer. Sync a
 - **Windows:** Windows 10/11 x64 or Windows 11 ARM64, with Windows PowerShell 5.1. Setup detects the native OS architecture and prepares private `uv` 0.13.3, native Python 3.13.16, and matching CPU model runtimes. No pre-installed Python, WSL, MSVC, or GPU is required.
 - **Mac:** macOS 13 or later for the core client; macOS 13.3 or later for the pinned semantic runtime. Phone connection and the audio build need Xcode Command Line Tools with Swift 5.9 or later; the agent can start Apple's installer if they are missing.
 - An Auday iPhone build with **Connect to your workflow**, with both devices connected to the same Wi-Fi.
-- Linux and Windows 10 ARM64 are outside the supported setup baseline. Optional local model engines have their own CPU requirements; setup verifies each selected capability.
+- **Linux:** the base client, phone connection, text sync, keyword search and readable export work, and need Python 3.13 or later with the `ssl` TLS-PSK client callback. The entrypoint is `sh scripts/bootstrap_linux.sh`; it builds a small `venv` connection environment and compiles nothing. The communication password is stored in the freedesktop.org Secret Service, which needs `secret-tool` (usually packaged as `libsecret-tools`) and an unlocked collection, meaning a local desktop session or an already unlocked keyring.
+- **Optional local models are not available on Linux.** Local semantic search and transcription need prebuilt engines that this repository ships and hash-checks for macOS and Windows only. Those capabilities report `optional_local_models_require_macos_or_windows` instead of failing silently. Windows 10 ARM64 stays outside the supported baseline.
+- Optional local model engines have their own CPU requirements; setup verifies each selected capability.
 - Models are not bundled. The agent installs selected semantic or transcription assets during their setup flow, verifies their hashes, and checks that they run locally.
 
 Core connection and context retrieval do not require an AI API key, an Auday cloud account, or a cloud relay.

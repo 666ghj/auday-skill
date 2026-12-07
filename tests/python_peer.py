@@ -7,7 +7,7 @@ import struct
 import threading
 import time
 
-from windows_link import CIPHER, IDENTITY, communication_key, receive_frame
+from link import CIPHER, IDENTITY, communication_key, receive_frame
 
 
 class PythonPeer:

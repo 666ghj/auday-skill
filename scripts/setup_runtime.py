@@ -34,6 +34,8 @@ def host_system():
         return "macos"
     if sys.platform == "win32":
         return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
     raise ValueError("setup_requires_macos_or_windows")
 
 
@@ -89,6 +91,11 @@ def require_supported_system(minimum_macos="13.0"):
     system = host_system()
     if system == "macos":
         require_macos(minimum_macos)
+    elif system == "linux":
+        # The base client, the Python TLS-PSK transport and keyword search need no
+        # managed runtime here. Optional local models stay unsupported until
+        # runtime-assets.tsv has verified Linux builds.
+        pass
     else:
         version = sys.getwindowsversion()
         if version.major < 10:
@@ -97,6 +104,17 @@ def require_supported_system(minimum_macos="13.0"):
         if architecture == "arm64" and version.build < 22000:
             raise ValueError("windows_arm64_requires_windows_11_or_later")
     return system
+
+
+def optional_model_system_error():
+    """Optional local runtimes ship prebuilt only for macOS and Windows.
+
+    The base client, the Python TLS-PSK transport and keyword search need no
+    managed runtime, so Linux stays supported for those alone.
+    """
+    if host_system() == "linux":
+        return "optional_local_models_require_macos_or_windows"
+    return None
 
 
 def runtime_asset(component, architecture=None, system=None):
@@ -442,6 +460,9 @@ def ensure_python(root, uv_path=None):
 def command_line_tools_status():
     if sys.platform == "win32":
         return {"ready": True, "reason": None, "toolchain": "not_required"}
+    if sys.platform.startswith("linux"):
+        # The Linux transport is pure Python; nothing has to be compiled.
+        return {"ready": True, "reason": None, "toolchain": "not_required"}
     if sys.platform != "darwin":
         return {"ready": False, "reason": "macos_or_windows_required"}
     selected = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, text=True, timeout=10)
@@ -523,7 +544,7 @@ def ensure_windows_link(root, uv_path=None, python_path=None):
 def _probe_windows_link(python, environment, *, architecture):
     # Run the exact transport's capability probe, with no peer or credentials.
     probe = subprocess.run(
-        [str(python), str(HERE / "windows_link.py"), "probe"],
+        [str(python), str(HERE / "link.py"), "probe"],
         env=environment, capture_output=True, text=True, check=True, timeout=30,
     )
     try:

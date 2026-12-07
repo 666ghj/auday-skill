@@ -33,9 +33,40 @@ class PlatformTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_linux_default_home_follows_xdg_data_home(self):
+        user = Path("synthetic-home")
+        with patch.object(platform, "is_windows", return_value=False), \
+                patch.object(platform, "is_linux", return_value=True), \
+                patch.dict(os.environ, {"XDG_DATA_HOME": "/xdg/data"}), \
+                patch.object(platform.Path, "home", return_value=user):
+            self.assertEqual(platform.default_home(), Path("/xdg/data/AudayWorkflow"))
+
+    def test_linux_default_home_ignores_relative_or_missing_xdg_value(self):
+        for value in (None, "", "relative/data"):
+            environment = {} if value is None else {"XDG_DATA_HOME": value}
+            with patch.object(platform, "is_windows", return_value=False), \
+                    patch.object(platform, "is_linux", return_value=True), \
+                    patch.dict(os.environ, environment, clear=False), \
+                    patch.object(platform.Path, "home", return_value=Path("synthetic-home")):
+                if value is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                self.assertEqual(platform.default_home(),
+                                 Path("synthetic-home/.local/share/AudayWorkflow"))
+
+    def test_linux_link_never_requires_swift(self):
+        with patch.object(auday.sys, "platform", "linux"), \
+                patch.object(auday, "bridge", side_effect=AssertionError("Swift used")):
+            self.assertEqual(auday.bridge_command(), [sys.executable, str(auday.HERE / "link.py")])
+
+    def test_live_connection_supported_covers_darwin_windows_and_linux(self):
+        for value, expected in (("darwin", True), ("win32", True),
+                                ("linux", True), ("freebsd13", False)):
+            with patch.object(auday.sys, "platform", value):
+                self.assertEqual(auday.live_connection_supported(), expected, value)
+
     def test_windows_bridge_never_requires_swift(self):
         with patch.object(auday, "is_windows", return_value=True), patch.object(auday, "bridge", side_effect=AssertionError("Swift used")):
-            self.assertEqual(auday.bridge_command(), [sys.executable, str(auday.HERE / "windows_link.py")])
+            self.assertEqual(auday.bridge_command(), [sys.executable, str(auday.HERE / "link.py")])
 
     def test_pair_window_uses_a_separate_console_without_password_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -15,6 +15,10 @@ def is_windows():
     return sys.platform == "win32"
 
 
+def is_linux():
+    return sys.platform.startswith("linux")
+
+
 def _user_home():
     try:
         return Path.home()
@@ -29,6 +33,12 @@ def default_home():
     if is_windows():
         local = os.environ.get("LOCALAPPDATA")
         return (Path(local) if local else _user_home() / "AppData" / "Local") / "AudayWorkflow"
+    if is_linux():
+        # XDG Base Directory Specification. An empty or relative value is
+        # ignored rather than joined, as the specification itself requires.
+        data = os.environ.get("XDG_DATA_HOME", "")
+        base = Path(data) if data.startswith("/") else _user_home() / ".local" / "share"
+        return base / "AudayWorkflow"
     return _user_home() / "Library" / "Application Support" / "AudayWorkflow"
 
 

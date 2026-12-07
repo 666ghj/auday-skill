@@ -1170,7 +1170,7 @@ def bridge():
     if _link_binary is not None:
         return _link_binary
     if sys.platform != "darwin":
-        raise ValueError("macOS_required_for_live_connection")
+        raise ValueError("macOS_required_for_swift_link")
     package = HERE / "link"
     build = package / ".build"
     build.mkdir(exist_ok=True)
@@ -1215,9 +1215,15 @@ def bridge():
 
 
 def bridge_command():
-    if is_windows():
-        return [sys.executable, str(HERE / "windows_link.py")]
-    return [str(bridge())]
+    if sys.platform == "darwin":
+        return [str(bridge())]
+    # Windows and Linux share the Python TLS-PSK transport.
+    return [sys.executable, str(HERE / "link.py")]
+
+
+def live_connection_supported():
+    """Platforms whose link program this repository can actually run."""
+    return sys.platform == "darwin" or sys.platform == "win32" or sys.platform.startswith("linux")
 
 
 def main():
@@ -1316,12 +1322,12 @@ def main():
                 "platform": sys.platform,
                 "python": sys.version.split()[0],
                 "tools": {
-                    x: shutil.which(x) for x in ["swift", "ffmpeg", "whisper-cli", "uv"]
+                    x: shutil.which(x) for x in ["swift", "ffmpeg", "whisper-cli", "uv", "secret-tool"]
                 },
                 "version": (HERE.parent / "VERSION").read_text().strip(),
                 "companionProtocol": "auday-workflow-link-v2",
                 "phoneSupport": "compatible-build-required",
-                "liveConnectionSupported": sys.platform in ("darwin", "win32"),
+                "liveConnectionSupported": live_connection_supported(),
                 "dataRoot": str(args.home.expanduser().resolve()),
                 "dataRootSource": home_source,
                 "runtimeRoot": str(data_root.support_root(args.home)),
@@ -1424,6 +1430,20 @@ def main():
                     subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_CONSOLE,
                                      close_fds=True, env=environment)
                     dump({"status": "awaiting_local_password_input"})
+                    return
+                if sys.platform.startswith("linux"):
+                    # No macOS `open` here: hand the user a launcher they start in
+                    # their own terminal, so the secret never reaches this process.
+                    launcher = app.root / "pair.sh"
+                    launcher.write_text("#!/bin/sh\n" + shlex.join(command) + "\n", encoding="utf-8")
+                    os.chmod(launcher, 0o700)
+                    dump(
+                        {
+                            "status": "awaiting_local_password_input",
+                            "launcher": str(launcher),
+                            "nextStep": "run the launcher in a local terminal; it asks for the password without echo",
+                        }
+                    )
                     return
                 launcher = app.root / "pair.command"
                 launcher.write_text("#!/bin/zsh\n" + shlex.join(command) + "\n", encoding="utf-8")

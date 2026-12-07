@@ -17,6 +17,13 @@ import semantic_search
 import setup_runtime
 
 
+OPTIONAL_LOCAL_MODELS_UNSUPPORTED = setup_runtime.optional_model_system_error() is not None
+OPTIONAL_MODELS_SKIP = unittest.skipIf(
+    OPTIONAL_LOCAL_MODELS_UNSUPPORTED,
+    "optional local model runtimes ship only for macOS and Windows",
+)
+
+
 def digest(value):
     return hashlib.sha256(value).hexdigest()
 
@@ -67,6 +74,7 @@ class FirstRunTests(unittest.TestCase):
         state_path.write_text(json.dumps(state))
         return previous, state_path.read_bytes()
 
+    @OPTIONAL_MODELS_SKIP
     def test_fresh_state_and_saved_deferral_do_not_repeat_recommendation(self):
         first = first_run.setup_status(self.root)
         self.assertTrue(first["recommendSemantic"])
@@ -97,6 +105,7 @@ class FirstRunTests(unittest.TestCase):
             "preserve",
         )
 
+    @OPTIONAL_MODELS_SKIP
     def test_semantic_setup_is_ready_only_after_smoke_and_can_follow_deferral(self):
         first_run.defer_semantic(self.root)
         visited = []
@@ -126,6 +135,7 @@ class FirstRunTests(unittest.TestCase):
         self.assertFalse(status["paired"])
         self.assertEqual(self.library.read_bytes(), self.before_library)
 
+    @OPTIONAL_MODELS_SKIP
     def test_failed_smoke_removes_new_configuration_and_preserves_library(self):
         first_run.defer_semantic(self.root)
         with patch.object(first_run, "require_supported_system"), \
@@ -143,6 +153,7 @@ class FirstRunTests(unittest.TestCase):
         self.assertFalse(first_run.setup_status(self.root)["semantic"]["verifiedBySetup"])
         self.assertEqual(list(self.profile.glob(".setup-*")), [])
 
+    @OPTIONAL_MODELS_SKIP
     def test_download_failure_remembers_request_without_reasking(self):
         with patch.object(first_run, "require_supported_system"), \
                 patch.object(first_run, "install_runtime", side_effect=ValueError("network unavailable")):
@@ -154,6 +165,7 @@ class FirstRunTests(unittest.TestCase):
         first_run.defer_semantic(self.root)
         self.assertEqual(first_run.setup_status(self.root)["nextStep"], "continue_the_users_task")
 
+    @OPTIONAL_MODELS_SKIP
     def test_failed_smoke_restores_previous_verified_configuration_exactly(self):
         config, state = self.create_verified_previous_setup()
         index = self.profile / "semantic.sqlite"
@@ -186,6 +198,7 @@ class FirstRunTests(unittest.TestCase):
         configured.assert_not_called()
         self.assertEqual(self.library.read_bytes(), self.before_library)
 
+    @OPTIONAL_MODELS_SKIP
     def test_model_download_failure_preserves_existing_configuration(self):
         config, state = self.create_verified_previous_setup()
         with patch.object(first_run, "require_supported_system"), \

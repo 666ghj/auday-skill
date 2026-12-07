@@ -21,7 +21,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import windows_link as link
+import link
 import windows_credentials as credentials
 from python_peer import PythonPeer
 
@@ -274,7 +274,7 @@ class WindowsPSKTests(unittest.TestCase):
     def test_cli_json_stdin_contract(self):
         password = generated_password()
         with PythonPeer(password) as peer:
-            result = subprocess.run([sys.executable, str(ROOT / "scripts/windows_link.py"), "request"],
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/link.py"), "request"],
                                     input=json.dumps({"password": password, "host": "127.0.0.1", "port": peer.port,
                                                       "request": {"op": "status"}, "timeout": 2}),
                                     capture_output=True, text=True, timeout=5)

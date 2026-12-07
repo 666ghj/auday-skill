@@ -12,7 +12,7 @@ The iPhone and computer exchange Auday data directly over an encrypted local pro
 
 ## Start here
 
-The bundled client runs on macOS, Windows 10/11 x64, or Windows 11 ARM64 and requires a compatible iPhone app with **Connect to your workflow / 接入你的工作流**. Installing this skill does not add that feature to the phone. If the page is missing, explain the companion requirement; do not claim access to recordings or fall back to extracting the phone's private container.
+The bundled client runs on macOS, Windows 10/11 x64, Windows 11 ARM64, or Linux, and requires a compatible iPhone app with **Connect to your workflow / 接入你的工作流**. Installing this skill does not add that feature to the phone. If the page is missing, explain the companion requirement; do not claim access to recordings or fall back to extracting the phone's private container.
 
 For a new installation, read [First-run setup](references/first-run.md). Start from an empty user environment: do not assume Python, package managers, developer tools, models, pairing, or a synchronized library already exist. Resolve scripts relative to this `SKILL.md`, using quoted absolute paths. Choose the host's entrypoint:
 
@@ -27,6 +27,14 @@ On Windows:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<skill-root>\scripts\bootstrap.ps1" check
 ```
+
+On Linux:
+
+```sh
+/bin/sh "<skill-root>/scripts/bootstrap_linux.sh" check
+```
+
+Linux needs Python 3.13 or later with the `ssl` TLS-PSK client callback, and the base client, phone connection, text sync, keyword search and readable export all work. Linux does **not** support the optional local models: semantic search and local transcription need prebuilt engines that this repository ships and hash-checks for macOS and Windows only, so on Linux `setup` reports `optional_local_models_require_macos_or_windows`. Say that plainly instead of promising a local model, and never present keyword matches as semantic results. Pairing on Linux uses the freedesktop.org Secret Service, so `secret-tool` (usually packaged as `libsecret-tools`) and an unlocked collection are required; ask the user to run the pairing launcher in their own graphical terminal.
 
 `check` needs no Python and downloads nothing. Use the same entrypoint with `doctor`, then `setup`. The bootstrap prepares private `uv` and managed Python. On Windows, it detects the native OS architecture even when the agent runs under emulation, then selects native Python 3.13.16 and model runtimes. Pairing uses Windows Credential Manager; setup needs no WSL, MSVC, or separate GPU. Optional model runtimes have additional CPU requirements described in the setup and audio guides; a failed optional capability must not block connection or text workflows. The PowerShell policy flag applies only to that process. macOS uses Python 3.12.15 and Keychain; phone connection and the audio build also need Xcode Command Line Tools with Swift 5.9 or later. Handle missing Apple tools through the system installer only on macOS.
 
