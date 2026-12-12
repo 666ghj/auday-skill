@@ -102,11 +102,29 @@ do {
         let parameters = NWParameters.tcp; parameters.includePeerToPeer = args.contains("--peer-to-peer")
         let browser = NWBrowser(for: .bonjour(type: "_auday-link._tcp", domain: "local."), using: parameters)
         let queue = DispatchQueue(label: "auday.discover"); var services: [String] = []
+        var discoveryError: String?
+        browser.stateUpdateHandler = { state in
+            switch state {
+            case .failed(let error), .waiting(let error):
+                discoveryError = networkFailure(error, discovering: true)
+            case .ready:
+                discoveryError = nil
+            default: break
+            }
+        }
         browser.browseResultsChangedHandler = { results, _ in
             services = results.compactMap { if case .service(let name, _, _, _) = $0.endpoint { return name }; return nil }.sorted()
         }
         browser.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 3) { browser.cancel(); try? emit(["services": services, "authenticated": false]); exit(0) }
+        queue.asyncAfter(deadline: .now() + 3) {
+            browser.cancel()
+            if let discoveryError {
+                try? emit(["ok": false, "error": discoveryError])
+                exit(1)
+            }
+            try? emit(["services": services, "authenticated": false])
+            exit(0)
+        }
         dispatchMain()
     case nil, "--help", "help": print("auday-link discover [--peer-to-peer] | pair --profile NAME --service NAME | request (JSON stdin) | session (JSON lines on stdin)")
     default: throw LinkError.message("unsupported_client_command")

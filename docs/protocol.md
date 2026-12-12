@@ -31,7 +31,7 @@ Successful replies include `ok`, `schemaVersion: 1`, `snapshot`, and `sourceDevi
 | `status` | optional `lease` | Connection scope/capabilities and snapshot readiness; a lease selects its bound preparation/generation; never starts preparation |
 | `prepareSnapshot` | optional `retry: true`, `useSnapshotLease: true` | Start or join one on-demand preparation; return immediately, with a lease when requested and supported |
 | `acquireSnapshot` | `snapshot` | Acquire a lease for an already prepared generation, when supported |
-| `releaseSnapshot` | `lease`, optional `snapshot` | Release this token, including a pending preparation without an identity |
+| `releaseSnapshot` | `lease`, optional `snapshot`, negotiated `syncResult` | Release this token, including a pending preparation without an identity |
 | `list` | `offset`, `snapshot`, optional `allowRecordChunks: true` | Up to 100 records or record-transfer descriptors and `nextOffset` |
 | `recordManifest` | `offset`, `snapshot`, optional `lease` | With `incrementalRecords`: up to 1,000 `{id, recordTransfer}` descriptors and `nextOffset`, without bodies |
 | `readRecords` | `ids` (1–100 unique IDs), `snapshot`, optional `lease` | With `incrementalRecords`: one descriptor per requested ID, optionally with Base64 `data` containing its exact JSON bytes |
@@ -73,6 +73,17 @@ keeps in-flight operations protected. Its bounded retained generations can
 return `snapshot_busy` when all available generations are active. A failed
 release is safe to report without discarding already verified local data;
 idle expiration eventually releases it.
+
+With both `snapshotLeases` and `syncFeedback` advertised, a desktop client may
+add `syncResult` to the normal text sync release. Use `textSaved` after the
+verified SQLite transaction commits (including a verified unchanged snapshot)
+or `textFailed` if text sync did not complete. Omit it on audio operations,
+pending preparation releases and older phones. The field contains no record
+content, paths or identifiers. It informs a temporary display on the phone
+and changes no permissions, records, lease rules or retry decisions.
+Release alone never implies success. The file library, audio, and semantic
+index have separate results on the computer. A missing report does not
+invalidate the desktop copy.
 
 The 2 MiB frame limit applies to each message, not an entire logical record. A record that cannot fit inline is represented in `list`/`read` as:
 

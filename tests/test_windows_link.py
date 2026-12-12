@@ -109,7 +109,7 @@ class WindowsLinkBoundaries(unittest.TestCase):
     def test_dns_resolution_has_deadline(self):
         with mock.patch.object(socket, "getaddrinfo", side_effect=lambda *a, **kw: time.sleep(0.4)):
             started = time.monotonic()
-            with self.assertRaisesRegex(link.LinkError, "awaiting_phone"):
+            with self.assertRaisesRegex(link.LinkError, "phone_connection_timed_out"):
                 link.endpoint_candidates({"host": "fixture.invalid", "port": 1234}, started + 0.05)
             self.assertLess(time.monotonic() - started, 0.3)
 
@@ -153,7 +153,7 @@ class WindowsPSKTests(unittest.TestCase):
 
     def test_wrong_password_releases_no_request(self):
         with PythonPeer(generated_password()) as peer:
-            with self.assertRaisesRegex(link.LinkError, "authentication_or_connection_failed"):
+            with self.assertRaisesRegex(link.LinkError, "phone_authentication_failed|authentication_or_connection_failed"):
                 self.call(peer, generated_password())
             self.assertEqual(peer.requests, [])
 
@@ -194,10 +194,32 @@ class WindowsPSKTests(unittest.TestCase):
     def test_read_timeout_does_not_resend(self):
         with PythonPeer(generated_password(), delay=1) as peer:
             started = time.monotonic()
-            with self.assertRaises(link.LinkError):
+            with self.assertRaisesRegex(link.LinkError, "phone_connection_timed_out"):
                 self.call(peer, timeout=0.15)
             self.assertLess(time.monotonic() - started, 0.7)
             self.assertEqual(len(peer.requests), 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS native handshake")
+    def test_mac_peer_distinguishes_failed_handshake_from_timeout(self):
+        from auday import bridge
+        with PythonPeer(generated_password()) as peer:
+            request = {"host": "127.0.0.1", "port": peer.port, "password": generated_password(),
+                       "request": {"op": "status"}, "timeout": 3}
+            result = subprocess.run([str(bridge()), "request"], input=json.dumps(request) + "\n",
+                                    capture_output=True, text=True, timeout=8)
+            self.assertEqual(json.loads(result.stdout)["error"], "phone_authentication_failed")
+            self.assertFalse(peer.requests)
+
+    def test_unreachable_address_and_failed_tls_are_distinct(self):
+        target = {"host": "127.0.0.1", "port": 1}
+        with mock.patch.object(socket, "socket") as tcp:
+            tcp.return_value.connect.side_effect = ConnectionRefusedError()
+            with self.assertRaisesRegex(link.LinkError, "phone_unreachable"):
+                link.request(target, generated_password(), {"op": "status"})
+            tcp.return_value.connect.side_effect = None
+            with mock.patch.object(ssl.SSLContext, "wrap_socket", side_effect=ssl.SSLError("synthetic")):
+                with self.assertRaisesRegex(link.LinkError, "phone_authentication_failed"):
+                    link.request(target, generated_password(), {"op": "status"})
 
     def test_failed_first_address_falls_back(self):
         with PythonPeer(generated_password()) as peer:

@@ -65,7 +65,7 @@ def tls_context(password):
 def _remaining(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise LinkError("awaiting_phone_or_wrong_password")
+        raise LinkError("phone_connection_timed_out")
     return remaining
 
 
@@ -180,9 +180,9 @@ def endpoint_candidates(destination, deadline):
     try:
         rows = resolved.get(timeout=_remaining(deadline))
     except queue.Empty:
-        raise LinkError("awaiting_phone_or_wrong_password") from None
+        raise LinkError("phone_connection_timed_out") from None
     if not rows:
-        raise LinkError("authentication_or_connection_failed")
+        raise LinkError("phone_unreachable")
     candidates = []
     for family, _, _, _, address in rows:
         if family in (socket.AF_INET, socket.AF_INET6) and (family, address) not in candidates:
@@ -236,10 +236,11 @@ def request(destination, password, payload, timeout=10, resolved=None):
     remembered = resolved.pop(key, None) if resolved is not None else None
     candidates = remembered or endpoint_candidates(destination, deadline)
     while True:
+        failure = "phone_unreachable"
         for index, (family, address) in enumerate(candidates):
             raw = socket.socket(family, socket.SOCK_STREAM)
             secured = None
-            sent = False
+            connected = sent = False
             try:
                 # Reserve time for other addresses if an advertised interface is
                 # down. Remembered addresses share at most half the time left:
@@ -252,6 +253,7 @@ def request(destination, password, payload, timeout=10, resolved=None):
                     budget = min(2, budget / (len(candidates) - index))
                 raw.settimeout(budget)
                 raw.connect(address)
+                connected = True
                 raw.settimeout(min(budget, _remaining(deadline)))
                 secured = context.wrap_socket(raw)
                 if secured.version() != "TLSv1.2" or secured.cipher()[0] != CIPHER:
@@ -265,16 +267,22 @@ def request(destination, password, payload, timeout=10, resolved=None):
                     # The address that answered goes first next time.
                     resolved[key] = [candidates[index], *candidates[:index], *candidates[index + 1:]]
                 return response
-            except (OSError, TimeoutError):
+            except OSError as error:
+                if isinstance(error, TimeoutError):
+                    failure = "phone_connection_timed_out"
+                elif connected and not sent and isinstance(error, ssl.SSLError):
+                    failure = "phone_authentication_failed"
+                elif connected:
+                    failure = "authentication_or_connection_failed"
                 if sent:
                     # Do not repeat requests after partial delivery.
-                    raise LinkError("authentication_or_connection_failed") from None
+                    raise LinkError(failure) from None
             finally:
                 if secured is not None:
                     secured.close()
                 raw.close()
         if candidates is not remembered:
-            raise LinkError("authentication_or_connection_failed")
+            raise LinkError(failure)
         remembered = None
         candidates = endpoint_candidates(destination, deadline)
 

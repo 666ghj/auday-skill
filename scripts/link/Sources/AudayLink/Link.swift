@@ -107,6 +107,25 @@ public final class FrameConnection {
     }
 }
 
+/// Classify the stage that failed. A TLS error alone cannot prove that a
+/// user typed a wrong password, and a timeout says nothing about credentials.
+public func networkFailure(_ error: NWError, discovering: Bool = false) -> String {
+    switch error {
+    case .dns(let code) where code == -65570: // kDNSServiceErr_PolicyDenied
+        return "local_network_permission_denied"
+    case .dns:
+        return discovering ? "local_network_discovery_failed" : "phone_service_not_found_keep_connection_page_open"
+    case .tls:
+        return "phone_authentication_failed"
+    case .posix(.ETIMEDOUT):
+        return "phone_connection_timed_out"
+    case .posix(.ECONNREFUSED), .posix(.EHOSTUNREACH), .posix(.ENETUNREACH), .posix(.ENETDOWN):
+        return "phone_unreachable"
+    default:
+        return discovering ? "local_network_discovery_failed" : "authentication_or_connection_failed"
+    }
+}
+
 public func call(endpoint: NWEndpoint, password: String, request: [String: Any], peerToPeer: Bool = false,
                  timeout: TimeInterval = 10) throws -> [String: Any] {
     let connection = NWConnection(to: endpoint, using: try linkParameters(password: password, peerToPeer: peerToPeer))
@@ -133,11 +152,23 @@ public func call(endpoint: NWEndpoint, password: String, request: [String: Any],
                     } catch { finish(.failure(error)) }
                 }
             }
-        case .failed: finish(.failure(LinkError.message("authentication_or_connection_failed")))
+        case .waiting(let error):
+            if connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                finish(.failure(LinkError.message("local_network_permission_denied")))
+            } else {
+                // Network.framework can report a failed PSK handshake as a
+                // waiting TLS error without ever transitioning to .failed.
+                let reason = networkFailure(error)
+                if ["phone_unreachable", "local_network_permission_denied", "phone_authentication_failed"].contains(reason) {
+                    finish(.failure(LinkError.message(reason)))
+                }
+            }
+        case .failed(let error):
+            finish(.failure(LinkError.message(networkFailure(error))))
         default: break
         }
     }
     connection.start(queue: queue)
-    if done.wait(timeout: .now() + timeout) == .timedOut { finish(.failure(LinkError.message("awaiting_phone_or_wrong_password"))) }
+    if done.wait(timeout: .now() + timeout) == .timedOut { finish(.failure(LinkError.message("phone_connection_timed_out"))) }
     connection.cancel(); lock.lock(); defer { lock.unlock() }; return try outcome!.get()
 }

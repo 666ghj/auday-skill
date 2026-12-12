@@ -67,9 +67,26 @@ class SnapshotPreparationFailed(ValueError):
         self.preparation_error = preparation_error if valid else None
 
 
+CONNECTION_HINTS = {
+    "phone_connection_timed_out": "The phone did not respond in time. Keep access open and check the current address and port.",
+    "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
+    "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
+    "local_network_permission_denied": "Allow Local Network access for the desktop app or helper, then try discovery again.",
+    "local_network_discovery_failed": "Discovery failed. Check Local Network access, or use the address and port shown on the phone.",
+    "phone_service_not_found_keep_connection_page_open": "Keep access on in the foreground. If discovery is blocked, use the current address and port.",
+    "authentication_or_connection_failed": "Check access and network reachability first, then verify the phone and saved pairing.",
+    "awaiting_phone_or_wrong_password": "Check the current address and port before changing your pairing.",
+    "reconnect_requires_synced_phone": "No previously synced phone to verify. Pair locally with the current address and port.",
+    "snapshot_preparation_timed_out": "The phone was still preparing after 30 minutes. Check its status before retrying.",
+}
+
+
 def error_payload(error):
     """The JSON a failed command prints."""
-    payload = {"ok": False, "error": str(error)}
+    code = str(error)
+    payload = {"ok": False, "error": code}
+    if code in CONNECTION_HINTS:
+        payload["hint"] = CONNECTION_HINTS[code]
     preparation_error = getattr(error, "preparation_error", None)
     if preparation_error:
         payload["preparationError"] = preparation_error
@@ -283,7 +300,30 @@ class Auday:
             raise ValueError("not_paired: run pair in a local terminal")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def request(self, payload, timeout=15):
+    def reconnect(self, destination):
+        """Probe a proposed endpoint with the OS credential before changing any pairing metadata."""
+        with self.operation_lock:
+            self.config()  # A new library still needs interactive pairing.
+            if not self.metadata().get("sourceDeviceID"):
+                raise ValueError("reconnect_requires_synced_phone")
+            # Only endpoint fields may enter a new connection file.
+            config = {"peerToPeer": destination.get("peerToPeer") is True}
+            if destination.get("service"):
+                config["service"] = destination["service"]
+            else:
+                host, port = destination.get("host"), destination.get("port")
+                if not isinstance(host, str) or not host or type(port) is not int or not 0 < port < 65536:
+                    raise ValueError("missing_endpoint")
+                config.update(host=host, port=port)
+            status = self.request({"op": "status"}, destination=config)
+            if status.get("schemaVersion") != 1 or status.get("access") not in (
+                "text-only-read-only", "text-and-audio-read-only"
+            ):
+                raise ValueError("unsupported_protocol_or_access_scope")
+            atomic_json(self.root / "connection.json", config)
+            return {"ok": True, "status": "reconnected", "access": status["access"]}
+
+    def request(self, payload, timeout=15, *, destination=None):
         if self.snapshot_lease and payload.get("op") in (
             "list", "assets", "read", "recordChunk", "prepareAudio", "audio",
             "recordManifest", "readRecords",
@@ -294,7 +334,7 @@ class Auday:
         if self.transport:
             result = self.transport(payload)
         else:
-            config = self.config()
+            config = self.config() if destination is None else dict(destination)
             config.update(profile=self.keychain_account, request=payload, timeout=max(1, timeout - 5))
             if self.link is None:
                 self.link = LinkSession(bridge_command())
@@ -303,7 +343,7 @@ class Auday:
             except subprocess.TimeoutExpired:
                 # Its late answer must not be read as the next request's reply.
                 self.close_link(wait=0)
-                raise
+                raise ValueError("phone_connection_timed_out") from None
             try:
                 result = json.loads(reply)
             except (ValueError, TypeError):
@@ -320,7 +360,7 @@ class Auday:
 
     @contextmanager
     def snapshot_access(self, snapshot, capabilities, *, prepare_if_needed=False,
-                        prepared_lease=None):
+                        prepared_lease=None, text_sync=False):
         if self.snapshot_lease is not None:
             if self.snapshot_lease["snapshot"] != snapshot:
                 raise ValueError("snapshot_changed")
@@ -366,19 +406,26 @@ class Auday:
         token = reply.get("lease")
         if not valid_lease_token(token):
             raise ValueError("invalid_snapshot_lease")
+        feedback = text_sync and capabilities.get("syncFeedback") is True
+        saved = False
         try:
             if reply.get("snapshot") != snapshot:
                 raise ValueError("invalid_snapshot_lease")
             self.snapshot_lease = {"snapshot": snapshot, "lease": token}
             yield
+            saved = True  # The text transaction committed. Markdown publication is separate.
         finally:
             self.snapshot_lease = None
-            self.release_snapshot_lease(token)
+            outcome = ("textSaved" if saved else "textFailed") if feedback else None
+            self.release_snapshot_lease(token, outcome)
 
-    def release_snapshot_lease(self, token):
+    def release_snapshot_lease(self, token, outcome=None):
         try:
             # Pending preparation may not have a snapshot identity yet.
-            self.request({"op": "releaseSnapshot", "lease": token})
+            request = {"op": "releaseSnapshot", "lease": token}
+            if outcome is not None:
+                request["syncResult"] = outcome
+            self.request(request)
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
@@ -394,7 +441,7 @@ class Auday:
             with self.snapshot_access(
                 status.get("snapshot"),
                 capabilities if isinstance(capabilities, dict) else {},
-                prepared_lease=status.get("lease"),
+                prepared_lease=status.get("lease"), text_sync=True,
             ):
                 result = self._sync(status, mode)
             transferred_at = time.perf_counter()
@@ -1005,6 +1052,8 @@ class Auday:
                 "seconds": round(time.perf_counter() - started, 3),
                 "directory": str(self.root / "audio"),
             }
+            if stopped in CONNECTION_HINTS:
+                summary["hint"] = CONNECTION_HINTS[stopped]
             if stopped_reason:
                 summary["preparationError"] = stopped_reason
             if listed:
@@ -1101,7 +1150,7 @@ class Auday:
                     code = str(error)
                     if length > AUDIO_CHUNK_BYTES and code in (
                         "invalid_range", "awaiting_phone_or_wrong_password",
-                        "authentication_or_connection_failed",
+                        "authentication_or_connection_failed", "phone_connection_timed_out",
                     ):
                         # The phone no longer accepts the size it advertised at
                         # the last sync, or the link could not carry the larger
@@ -1220,6 +1269,21 @@ def bridge_command():
     return [str(bridge())]
 
 
+def bridge_result(command):
+    # Inherit the controlling terminal for hidden pairing. Consume only JSON
+    # stdout so that failures never print a second error containing arguments.
+    result = subprocess.run(command, stdout=subprocess.PIPE)
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("connection_failed") from None
+    if not isinstance(payload, dict):
+        raise ValueError("connection_failed")
+    if result.returncode or payload.get("ok") is False:
+        raise ValueError(payload.get("error", "connection_failed"))
+    return payload
+
+
 def main():
     if is_windows():
         for stream in (sys.stdout, sys.stderr):
@@ -1239,15 +1303,16 @@ def main():
                                  help="Return later commands to AUDAY_HOME or the platform default")
     discover = commands.add_parser("discover")
     discover.add_argument("--peer-to-peer", action="store_true")
-    for name in ["pair", "pair-window"]:
+    for name in ["pair", "pair-window", "reconnect"]:
         pair = commands.add_parser(name)
         target = pair.add_mutually_exclusive_group(required=True)
         target.add_argument("--service")
         target.add_argument("--host")
         pair.add_argument("--port", type=int)
         pair.add_argument("--peer-to-peer", action="store_true")
-        pair.add_argument("--new-library", action="store_true",
-                          help="Start a separate library here even though this profile exists under another data root")
+        if name != "reconnect":
+            pair.add_argument("--new-library", action="store_true",
+                              help="Start a separate library here even though this profile exists under another data root")
     sync = commands.add_parser("sync")
     sync.add_argument("--mode", choices=["incremental", "full"], default="incremental",
                       help="Reuse verified unchanged records by default; full downloads all text again")
@@ -1353,11 +1418,11 @@ def main():
         ))
         return
     if args.command == "discover":
-        subprocess.run(
-            bridge_command() + ["discover"]
-            + (["--peer-to-peer"] if args.peer_to_peer else []),
-            check=True,
-        )
+        result = bridge_result(bridge_command() + ["discover"]
+                               + (["--peer-to-peer"] if args.peer_to_peer else []))
+        if result.get("services") == []:
+            result["hint"] = CONNECTION_HINTS["phone_service_not_found_keep_connection_page_open"]
+        dump(result)
         return
     if args.command == "export":
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.profile):
@@ -1385,17 +1450,17 @@ def main():
             result = semantic_search.search(root, args.query, args.kind, args.date, args.limit)
         dump(result)
         return
-    if args.command in ("pair", "pair-window", "sync"):
+    if args.command in ("pair", "pair-window", "sync", "reconnect"):
         # Ask before Auday() creates a profile folder and an empty library here.
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.profile):
             raise ValueError("invalid_profile_name")
-        if args.command == "sync":
+        if args.command in ("sync", "reconnect"):
             data_root.ensure_paired_here(args.home, args.profile)
         else:
             data_root.ensure_single_library(args.home, args.profile, args.new_library)
     app = Auday(args.home, args.profile)
     try:
-        if args.command in ["pair", "pair-window"]:
+        if args.command in ["pair", "pair-window", "reconnect"]:
             if args.command == "pair-window":
                 bridge_command()
                 command = [
@@ -1436,7 +1501,7 @@ def main():
                     }
                 )
                 return
-            command = bridge_command() + ["pair", "--profile", app.keychain_account]
+            command = ["pair", "--profile", app.keychain_account]
             config = {}
             if args.service:
                 command += ["--service", args.service]
@@ -1449,8 +1514,15 @@ def main():
             if args.peer_to_peer:
                 command += ["--peer-to-peer"]
             config["peerToPeer"] = args.peer_to_peer
-            subprocess.run(command, check=True)
-            atomic_json(app.root / "connection.json", config)
+            if args.command == "reconnect":
+                dump(app.reconnect(config))
+            else:
+                with app.operation_lock:
+                    paired = bridge_result(bridge_command() + command)
+                    if paired.get("ok") is not True:
+                        raise ValueError("pair_failed")
+                    atomic_json(app.root / "connection.json", config)
+                    dump(paired)
         elif args.command == "sync":
             dump(app.sync(mode=args.mode))
         elif args.command == "library":

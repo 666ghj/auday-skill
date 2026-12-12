@@ -36,9 +36,27 @@ The user enters the password locally. On Windows, `pair-window` opens a real loc
 
 Known local endpoints can use `--host <address> --port <port>`. On Mac, Apple peer-to-peer discovery and pairing both require `--peer-to-peer`; the client then connects to the Bonjour service endpoint, not a guessed IP address. Physical wireless behavior remains a separate validation requirement.
 
+The phone stores its communication password in the iOS Keychain. Closing the page stops access and does not regenerate the password. The listener can get a different port each time access starts. Choosing **New password** stops access and requires every paired computer to pair again. Avoid resetting it to troubleshoot an unreachable address.
+
 The phone generates a 16-character random Base32 secret, displayed in four groups. Case, whitespace, and hyphens are normalized. It contains 80 bits of randomness before key derivation. HKDF does not increase that entropy. Do not replace it with a six-digit PIN, a user-chosen phrase, or a bypass of authentication.
 
 The secret is shared by authorized clients. This version does not provide per-computer credentials or revocation. Changing the password or closing access stops future reads, not already-exported copies.
+
+### If discovery fails or the port changes
+
+A successful scan can return an empty list. An error starting or running the browser is reported separately. Keep access enabled in the foreground. On iPhone versions that show the local address and port, tap that row to copy it. If only the port is visible, obtain the reachable phone address separately. An IPv6 endpoint looks like `[2001:db8::7]:50123`. Pass the host without brackets and the port as separate arguments.
+
+For an existing synchronized profile, use the current endpoint with the saved OS credential. Only save a replacement after authenticating the same source phone. Use `--service` to go back to discovery when it works again.
+
+```text
+<auday> reconnect --host <address> --port <current-port>
+<auday> reconnect --service <discovered-name>
+<auday> status --live
+```
+
+Choose one reconnect command. A connection that has never synced has no verified archive identity to compare. For that case or a new pairing, run `<auday> pair-window --host <address> --port <current-port>` and enter the existing password locally. The address must be reachable from this computer. Manual entry does not bypass network isolation. Cross-network VPN operation has not been verified.
+
+Compatible phones show recent authenticated activity, text or audio transfer, and whether the computer confirmed saving the text database. A generic transfer-ended message from an older client carries no success guarantee. Check the desktop result for file publication and audio outcomes. A timeout does not establish that the password changed.
 
 ## Query and fetch
 
@@ -116,6 +134,11 @@ With a compatible phone, the audio catalogue is lightweight: the `audio` command
 | Result | Action |
 | --- | --- |
 | `not_paired` or missing OS credential | Start the local pairing prompt |
+| `phone_connection_timed_out` or `phone_unreachable` | Keep access open, verify Wi-Fi and the current port, and reconnect if the manual address is stale |
+| `phone_authentication_failed` | The secure handshake failed. Verify the selected phone and existing password locally. Pair again if it changed |
+| `local_network_permission_denied` | Check Local Network permission for the responsible desktop app or helper |
+| `local_network_discovery_failed` or `phone_service_not_found_keep_connection_page_open` | Check the access page and discovery settings. Use a reachable manual address if available |
+| `authentication_or_connection_failed` | The failing stage is uncertain. Check network reachability before pairing |
 | `awaiting_phone_or_wrong_password` | Check the active phone page, reachable LAN, local-network permission, and matching password; do not retry without a bound |
 | `another_library_exists` or `not_paired_here` | Ask the user; see [Decisions for the user](#decisions-for-the-user) |
 | `saved_data_root_unavailable` | Ask the user; see [Decisions for the user](#decisions-for-the-user) |
