@@ -89,7 +89,7 @@ Keep keyword search and readable export available. Honor the saved choice instea
 
 ## Connect and obtain useful context
 
-Follow [Connection](connection.md): same Wi-Fi, local-network permission, phone connection page open, and a local password prompt. Keep “skill files installed,” “tools verified,” “phone paired,” and “first sync complete” as separate states.
+Follow [Connection](connection.md): same Wi-Fi, local-network permission, phone connection page open during pairing, and a local password prompt. For background transfers, follow the notice on the phone. Keep “skill files installed,” “tools verified,” “phone paired,” and “first sync complete” as separate states.
 
 During the first `sync`, follow [Choose audio for this sync](connection.md#choose-audio-for-this-sync). With **Text and audio**, the default choice downloads all missing recordings after confirmation. Offer on-demand access in the same question. **All text** needs no audio choice. A preview alone leaves the archive unsynchronized. Saving recordings requires no transcription models.
 

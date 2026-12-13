@@ -175,46 +175,76 @@ def download(app, metadata, identities, stack, feedback, saved, failed, *, comma
     config = app.config()
     config["profile"] = app.keychain_account
     report("Receiving audio files", len(saved) + len(failed), len(identities), "assets", force=True)
-    for n in range(0, len(pending), MAX_BATCH):
-        batch = pending[n:n + MAX_BATCH]
+    position = 0
+    resumed_bytes = 0
+    while position < len(pending):
+        # Advance only through fully handled items. If a file is interrupted,
+        # the next request starts with that same recording, in the same lease.
+        batch = pending[position:position + MAX_BATCH]
         items = [request_item(app.root, asset) for asset in batch]
         request = {"op": "audioStream", "snapshot": snapshot,
                    "lease": app.snapshot_lease["lease"], "items": items}
         if app.snapshot_lease["reportsProgress"]:
-            request["syncProgress"] = {"completed": n, "total": len(pending)}
+            request["syncProgress"] = {"completed": position, "total": len(pending)}
         started = time.perf_counter()
-        with open_stream(command(), config, request) as reader:
-            for k, (item, asset) in enumerate(zip(items, batch)):
-                reply = header(reader)
-                if not reply["ok"]:
-                    code = reply.get("error")
-                    if not isinstance(code, str) or not re.fullmatch("[a-z_]{1,80}", code):
-                        raise ValueError("invalid_audio_frame")
-                    if "id" not in reply:
-                        if not n and not k and code in (
-                            "read_only_operation_not_supported", "read_only", "invalid_request", "unsupported_operation",
-                        ):
-                            raise StreamUnavailable(code)
-                        raise ValueError(code)
-                    if reply["id"] != item["id"]:
-                        raise ValueError("invalid_audio_frame")
-                    failed.append({"id": item["id"], "error": code})
-                else:
-                    check_source(reply, snapshot, device)
-                    try:
-                        saved[item["id"]] = receive_file(
-                            reader, app, item, reply, asset, snapshot, started, publish_json)
-                    except ValueError as error:
-                        if str(error) != "audio_hash_mismatch":
-                            raise
-                        failed.append({"id": item["id"], "error": "audio_hash_mismatch"})
-                done = len(saved) + len(failed)
-                if done < len(identities):
-                    report("Receiving audio files", done, len(identities), "assets")
-                started = time.perf_counter()
-            end = header(reader)
-            check_source(end, snapshot, device)
-            if (not end["ok"] or end.get("complete") is not True or type(end.get("count")) is not int
-                    or end["count"] != len(items)):
-                raise ValueError("invalid_audio_stream_end")
+        first = position
+        try:
+            with open_stream(command(), config, request) as reader:
+                for item, asset in zip(items, batch):
+                    reply = header(reader)
+                    if not reply["ok"]:
+                        code = reply.get("error")
+                        if not isinstance(code, str) or not re.fullmatch("[a-z_]{1,80}", code):
+                            raise ValueError("invalid_audio_frame")
+                        if "id" not in reply:
+                            if not position and not feedback.get("streamRetries") and code in (
+                                "read_only_operation_not_supported", "read_only", "invalid_request", "unsupported_operation",
+                            ):
+                                raise StreamUnavailable(code)
+                            raise ValueError(code)
+                        if reply["id"] != item["id"]:
+                            raise ValueError("invalid_audio_frame")
+                        failed.append({"id": item["id"], "error": code})
+                    else:
+                        check_source(reply, snapshot, device)
+                        try:
+                            result = receive_file(reader, app, item, reply, asset, snapshot, started, publish_json)
+                            if resumed_bytes and reply["offset"]:
+                                result["transferredBytes"] += resumed_bytes
+                            saved[item["id"]] = result
+                        except ValueError as error:
+                            if str(error) != "audio_hash_mismatch":
+                                raise
+                            failed.append({"id": item["id"], "error": "audio_hash_mismatch"})
+                    position += 1
+                    resumed_bytes = 0
+                    done = len(saved) + len(failed)
+                    if done < len(identities):
+                        report("Receiving audio files", done, len(identities), "assets")
+                    started = time.perf_counter()
+                end = header(reader)
+                check_source(end, snapshot, device)
+                if (not end["ok"] or end.get("complete") is not True or type(end.get("count")) is not int
+                        or end["count"] != len(items)):
+                    raise ValueError("invalid_audio_stream_end")
+        except ValueError as error:
+            # Never turn a missing trailer, refused scope, invalid frame or bad
+            # digest into successful completion. A transient drop can recover
+            # only if the same phone still acknowledges the original lease.
+            if (str(error) not in ("audio_stream_interrupted", "connection_closed", "phone_unreachable")
+                    or position >= first + len(items) or feedback.get("streamRetries")
+                    or not app.confirm_resume(snapshot, audio=True)):
+                raise
+            old = pending[position]
+            row = app.db.execute("SELECT body FROM assets WHERE id=?", (old["id"],)).fetchone()
+            current = json.loads(row[0]) if row else None
+            if (not isinstance(current, dict) or current.get("id") != old["id"]
+                    or current.get("contentRevision") != old.get("contentRevision")):
+                raise ValueError("invalid_asset_metadata") from None
+            # A successful header persisted the exact SHA before any file data.
+            # Count the prefix received on this attempt, excluding older partials.
+            resumed_bytes = max(0, resumable_offset(app.root, current) - items[position - first]["offset"])
+            pending[position] = current
+            feedback["streamRetries"] = 1
+            report("Reconnected to the same phone. Resuming interrupted audio", force=True)
     report("Audio stream verified", len(saved), len(identities), "assets", force=True)

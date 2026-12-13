@@ -44,12 +44,12 @@ For hosts without a native installer, the agent can copy the package to the supp
 
 ## Connect
 
-Before connecting: use the same Wi-Fi on your iPhone and computer, allow the required **Local Network** access when asked, and keep the phone's connection page open during transfer.
+Connect both devices to the same Wi-Fi. Allow **Local Network** access when asked and keep the connection page open until your computer authenticates.
 
 1. On iPhone, open **Settings → Connect to your workflow**.
 2. Choose **All text** or **Text and audio**, then enable access. Both options are read-only.
 3. Ask your desktop agent to connect to Auday. Enter the phone's generated communication password in the local prompt, never in chat.
-4. Keep the iPhone page open during synchronization. With **Text and audio**, the agent previews the number of recordings still needed, their estimated size and the extra download time when available. Choose **all recordings** (default) to save them for offline use, or **on demand** to sync text and the recording list now and fetch individual files later. If all files are already verified or you chose **All text**, there is no audio question.
+4. If the iPhone confirms background sync is available, you can switch apps or lock it. Access closes when the background transfer ends. Navigating away from the connection page stops access. With older versions or limited background time, keep the page open. With **Text and audio**, the agent previews the number of recordings still needed, their estimated size and the extra download time when available. Choose **all recordings** (default) to save them for offline use, or **on demand** to sync text and the recording list now and fetch individual files later. If all files are already verified or you chose **All text**, there is no audio question.
 
 Example requests:
 

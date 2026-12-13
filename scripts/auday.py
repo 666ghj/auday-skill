@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from progress import muted, report
 from platform_utils import is_windows, lock_file, unlock_file, secure_directory
-from incremental_sync import body_hash, body_json, fetch_records
+from incremental_sync import body_hash, body_json, bulk_pages, fetch_records
 import data_root
 import audio_stream
 from audio_plan import record_audio_rate
@@ -75,7 +75,7 @@ class SnapshotPreparationFailed(ValueError):
 
 
 CONNECTION_HINTS = {
-    "audio_stream_interrupted": "Keep the access page open and repeat the same download to resume verified files.",
+    "audio_stream_interrupted": "Check that phone access is enabled, then repeat the download to resume verified files.",
     "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
     "phone_connection_timed_out": (
         "The connection request timed out. Keep access open and check the current address and port."
@@ -344,6 +344,32 @@ class Auday:
             if payload.get("snapshot") != self.snapshot_lease["snapshot"]:
                 raise ValueError("snapshot_changed")
             payload = {**payload, "lease": self.snapshot_lease["lease"]}
+            if payload["op"] in ("list", "assets", "readRecords", "recordManifest", "recordChunk"):
+                try:
+                    return self._request_once(payload, timeout, destination)
+                except ValueError as error:
+                    if (str(error) not in ("connection_closed", "phone_unreachable")
+                            or destination is not None or not self.confirm_resume(payload["snapshot"])):
+                        raise
+                    report("Reconnected to the same snapshot. Retrying the interrupted page", force=True)
+        return self._request_once(payload, timeout, destination)
+
+    def confirm_resume(self, snapshot, *, audio=False):
+        """One short probe per lease. Never prepare or acquire a replacement snapshot here."""
+        active = self.snapshot_lease
+        if active is None or active["snapshot"] != snapshot or active.get("retried"):
+            return False
+        active["retried"] = True
+        try:
+            reply = self.request({"op": "status", "lease": active["lease"], "snapshot": snapshot}, timeout=4)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+            return False
+        return (reply.get("snapshot") == snapshot and reply.get("lease") == active["lease"]
+                and reply.get("schemaVersion") == 1 and reply.get("snapshotState") == "ready"
+                and reply.get("access") in ("text-only-read-only", "text-and-audio-read-only")
+                and (not audio or reply["access"] == "text-and-audio-read-only"))
+
+    def _request_once(self, payload, timeout, destination):
         if self.transport:
             result = self.transport(payload)
         else:
@@ -619,6 +645,7 @@ class Auday:
         self.validate_status(status)
         preview = preview and status.get("capabilities", {}).get("audioFeedbackV1") is True
         total = status["assetCount"]
+        bulk = bulk_pages(self, status)
         rows = []
         if total:
             report("Checking the audio catalogue", 0, total, "assets", force=True)
@@ -626,11 +653,13 @@ class Auday:
             request = {"op": "assets", "offset": len(rows), "snapshot": status["snapshot"]}
             if preview:
                 request["syncResult"] = "preview"
+            if bulk:
+                request["bulk"] = True
             reply = self.request(request)
             if reply.get("snapshot") != status["snapshot"] or reply.get("sourceDeviceID") != status["sourceDeviceID"]:
                 raise ValueError("snapshot_changed")
             page = reply.get("assets")
-            if not isinstance(page, list) or not 0 < len(page) <= 100 or len(rows) + len(page) > total:
+            if not isinstance(page, list) or not 0 < len(page) <= (400 if bulk else 100) or len(rows) + len(page) > total:
                 raise ValueError("invalid_page")
             rows.extend(page)
             report("Checking the audio catalogue", len(rows), total, "assets")
@@ -727,14 +756,17 @@ class Auday:
             stage = "Receiving text records" if op == "list" else "Receiving audio catalog"
             report(stage, 0, total, "records" if op == "list" else "assets")
             while True:
-                reply = self.request({
+                request = {
                     "op": op, "offset": offset, "snapshot": snapshot,
                     "allowRecordChunks": capabilities.get("chunkedRecords") is True,
-                })
+                }
+                if op == "assets" and bulk_pages(self, status):
+                    request["bulk"] = True
+                reply = self.request(request)
                 if reply["snapshot"] != snapshot:
                     raise ValueError("snapshot_changed")
                 rows = reply[field]
-                if not isinstance(rows, list) or len(rows) > 100:
+                if not isinstance(rows, list) or len(rows) > (400 if request.get("bulk") else 100):
                     raise ValueError("invalid_page")
                 if op == "list":
                     rows = [self.complete_record(row, snapshot, capabilities, staged_records) for row in rows]
@@ -921,7 +953,7 @@ class Auday:
                 if now >= deadline:
                     raise ValueError("snapshot_preparation_timed_out")
                 if now >= next_notice:
-                    report("Still preparing text snapshot on phone; keep the connection page open", force=True)
+                    report("Still preparing text snapshot on phone. Follow its background sync notice or keep the page visible", force=True)
                     next_notice = now + SNAPSHOT_PREPARATION_NOTICE_SECONDS
                 time.sleep(interval)
                 # Quick snapshots stay responsive; a build lasting minutes is
@@ -1238,6 +1270,8 @@ class Auday:
                 "transport": "cache" if cached == len(identities) else "stream-v1" if streaming else "chunks",
                 "directory": str(self.root / "audio"),
             }
+            if feedback.get("streamRetries"):
+                summary["streamRetries"] = feedback["streamRetries"]
             if stopped in CONNECTION_HINTS:
                 summary["hint"] = CONNECTION_HINTS[stopped]
             if stopped_reason:

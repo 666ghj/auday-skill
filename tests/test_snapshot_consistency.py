@@ -236,6 +236,37 @@ class SnapshotConsistencyTests(unittest.TestCase):
         self.assertNotIn("Keychain", auth["hint"])
         self.assertIn("password", auth["hint"])
 
+    def test_dropped_page_rechecks_the_lease_once_and_does_not_rebuild(self):
+        original = self.app.transport
+        attempts = []
+        def drop_once(request):
+            if request["op"] == "list":
+                attempts.append(request)
+                if len(attempts) == 1:
+                    return {"ok": False, "error": "connection_closed"}
+            return original(request)
+
+        self.app.transport = drop_once
+        self.assertEqual(self.app.sync()["recordCount"], 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(sum(c["op"] == "prepareSnapshot" for c in self.peer.calls), 1)
+        self.assertFalse(self.peer.leases)
+
+    def test_authentication_failure_never_repeats_a_page(self):
+        original = self.app.transport
+        attempts = []
+        def refuse(request):
+            if request["op"] == "list":
+                attempts.append(request)
+                return {"ok": False, "error": "phone_authentication_failed"}
+            return original(request)
+        self.app.transport = refuse
+        with self.assertRaisesRegex(ValueError, "phone_authentication_failed"):
+            self.app.sync()
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.app.metadata())
+
     def test_new_arrivals_wait_for_the_next_explicit_sync(self):
         self.peer.before_list = lambda: setattr(self.peer, "snapshot", "b" * 64)
         result = self.app.sync()
