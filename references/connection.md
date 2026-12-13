@@ -38,6 +38,8 @@ Known local endpoints can use `--host <address> --port <port>`. On Mac, Apple pe
 
 The phone stores its communication password in the iOS Keychain. Closing the page stops access and does not regenerate the password. The listener can get a different port each time access starts. Choosing **New password** stops access and requires every paired computer to pair again. Avoid resetting it to troubleshoot an unreachable address.
 
+After a Skill update or a switch between local builds, macOS may ask whether the newly built `auday-link` can read the existing pairing from Keychain. A request can time out while that prompt is open, before the computer reaches the phone. If the user recognizes the helper they just launched, have them handle the macOS prompt locally and retry. Keep the existing iPhone password. Never ask for a login password in chat or change Keychain permissions on the user's behalf.
+
 The phone generates a 16-character random Base32 secret, displayed in four groups. Case, whitespace, and hyphens are normalized. It contains 80 bits of randomness before key derivation. HKDF does not increase that entropy. Do not replace it with a six-digit PIN, a user-chosen phrase, or a bypass of authentication.
 
 The secret is shared by authorized clients. This version does not provide per-computer credentials or revocation. Changing the password or closing access stops future reads, not already-exported copies.

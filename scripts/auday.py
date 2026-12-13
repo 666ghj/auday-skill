@@ -77,7 +77,11 @@ class SnapshotPreparationFailed(ValueError):
 CONNECTION_HINTS = {
     "audio_stream_interrupted": "Keep the access page open and repeat the same download to resume verified files.",
     "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
-    "phone_connection_timed_out": "The phone did not respond in time. Keep access open and check the current address and port.",
+    "phone_connection_timed_out": (
+        "The connection request timed out. Keep access open and check the current address and port."
+        + (" After a Skill update, also check for a macOS Keychain prompt for auday-link. "
+           "A timeout alone does not require a new phone password." if sys.platform == "darwin" else "")
+    ),
     "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
     "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
     "local_network_permission_denied": "Allow Local Network access for the desktop app or helper, then try discovery again.",

@@ -231,6 +231,9 @@ class SnapshotConsistencyTests(unittest.TestCase):
         auth = auday.error_payload(ValueError("phone_authentication_failed"))
         self.assertNotEqual(auth["hint"], timeout["hint"])
         self.assertIn("port", timeout["hint"])
+        # A rebuilt Mac helper may be waiting for local approval before TLS.
+        self.assertEqual("Keychain" in timeout["hint"], sys.platform == "darwin")
+        self.assertNotIn("Keychain", auth["hint"])
         self.assertIn("password", auth["hint"])
 
     def test_new_arrivals_wait_for_the_next_explicit_sync(self):
