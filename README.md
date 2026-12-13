@@ -49,7 +49,7 @@ Before connecting: use the same Wi-Fi on your iPhone and computer, allow the req
 1. On iPhone, open **Settings → Connect to your workflow**.
 2. Choose **All text** or **Text and audio**, then enable access. Both options are read-only.
 3. Ask your desktop agent to connect to Auday. Enter the phone's generated communication password in the local prompt, never in chat.
-4. Keep the iPhone page active during synchronization. Ask your agent to use the available context.
+4. Keep the iPhone page open during synchronization. With **Text and audio**, the agent previews the number of recordings still needed, their estimated size and the extra download time when available. Choose **all recordings** (default) to save them for offline use, or **on demand** to sync text and the recording list now and fetch individual files later. If all files are already verified or you chose **All text**, there is no audio question.
 
 Example requests:
 
@@ -60,7 +60,7 @@ Example requests:
 
 The agent can use exact keyword search or [local semantic search](references/semantic-search.md) for concepts and paraphrases. If you chose semantic search during setup, the agent builds the persistent index after the first sync. It does not send text to an embedding API. The agent shows processing stages and measured counts during synchronization, indexing and audio analysis.
 
-Synchronization defaults to incremental transfer with a compatible phone: a complete lightweight manifest is checked, and only new, changed, or locally damaged text bodies are downloaded. Ask for a full refresh to use `sync --mode full`. Older phones report an explicit full-transfer fallback; the first verified baseline still downloads all text once. Phone snapshot preparation remains a full-archive operation.
+Text sync defaults to incremental transfer with a compatible phone. A complete lightweight manifest is checked, and only new, changed, or locally damaged text bodies are downloaded. You can refresh all text with `sync --mode full` and choose how to handle audio separately. Older phones report a full-transfer fallback. The first sync downloads all text once to establish a verified baseline. Phone snapshot preparation remains a full-archive operation.
 
 Your synchronized SQLite database persists after restarting the computer. Sync also maintains a [local file library](references/library.md), with an index, records organized by date and type, complete source metadata, and a separate `notes/` folder for your own work. Unchanged files are reused; removed sources and edits to managed files are preserved separately. Existing caches can create this library offline with `library`. The [readable export](references/context.md#readable-files) remains available for independent static snapshots.
 
@@ -82,7 +82,9 @@ The integrated transcription setup offers multilingual Whisper `small` Q5_1 (190
 
 Both clients use a generated 16-character communication secret, HKDF-SHA256, and TLS 1.2 ECDHE-PSK with ChaCha20-Poly1305. They do not accept arbitrary short human passwords or fall back to plaintext. Mac uses its native Swift bridge; Windows uses managed Python TLS-PSK and Bonjour discovery. See the [protocol](docs/protocol.md) for the exact boundary and current limitations.
 
-Pairing secrets are kept in macOS Keychain or Windows Credential Manager, not in chat or the database. The archive is kept in a folder you can open: `~/Auday/default/` on Mac or `%USERPROFILE%\Auday\default\` on Windows, with the text database `library.sqlite` and readable Markdown files in `library/`. To keep it elsewhere, such as on an external drive, save that location once with `data-root --save`. Private runtimes and models stay in the hidden application folder. Installations from earlier versions keep using their existing location. Model files, configuration, and indexes are also stored locally. Text is synchronized first; audio is fetched when needed. Disabling access prevents future reads but cannot recall copies already downloaded to another device.
+Pairing secrets are kept in macOS Keychain or Windows Credential Manager, not in chat or the database. The archive is kept in a folder you can open: `~/Auday/default/` on Mac or `%USERPROFILE%\Auday\default\` on Windows, with the text database `library.sqlite` and readable Markdown files in `library/`. To keep it elsewhere, such as on an external drive, save that location once with `data-root --save`. Private runtimes and models stay in the hidden application folder. Installations from earlier versions keep using their existing location. Model files, configuration, and indexes are also stored locally.
+
+The [audio choice](references/connection.md#choose-audio-for-this-sync) applies to this sync. Verified recordings in `audio/` are reused. Compatible devices stream batches of recordings over encrypted connections. Older phones use the existing chunked transfer, and older skills continue fetching audio on demand. Disabling access prevents future reads but cannot recall copies already downloaded to another device.
 
 With an on-demand companion, enabling access makes the phone available immediately; the archive is prepared only when the computer requests a sync. Large text records use resumable, verified chunks, keeping complete saved content and source references intact. Skill 0.3.0 also supports earlier companions that prepare their snapshots in advance.
 

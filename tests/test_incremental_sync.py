@@ -217,6 +217,54 @@ class IncrementalSyncTests(unittest.TestCase):
         self.peer.reset_observations()
         return previous
 
+    def test_body_progress_counts_only_changed_records_in_verified_batches(self):
+        self.app.sync()
+        self.peer.reset_observations()
+        self.peer.mutate = lambda _, reply: reply.get("capabilities", {}).update(syncProgressV1=True)
+        self.peer.publish(self.rows + [record(f"new-{n:03d}") for n in range(205)])
+        self.peer.descriptor_only.add("new-003")
+        self.assertEqual(self.app.sync()["reusedRecords"], 3)
+        self.assertEqual([call.get("syncProgress") for call in self.peer.calls if call["op"] == "readRecords"],
+                         [{"completed": count, "total": 205} for count in (0, 100, 200)])
+        self.assertFalse(any("syncProgress" in call for call in self.peer.calls
+                             if call["op"] not in ("readRecords", "status")))
+        self.assertTrue(self.peer.chunk_offsets)
+
+    def test_body_progress_requires_boolean_opt_in(self):
+        for value in (False, None, 1, "true"):
+            with self.subTest(value=value):
+                self.peer.reset_observations()
+                self.peer.mutate = lambda _, reply: reply.get("capabilities", {}).update(syncProgressV1=value)
+                self.app.sync(mode="full")
+                self.assertTrue(self.peer.body_ids)
+                self.assertFalse(any("syncProgress" in call for call in self.peer.calls))
+
+    def test_token_alone_cannot_enable_progress_without_negotiated_leases(self):
+        def change_capabilities(request, reply):
+            if request["op"] == "prepareSnapshot":
+                reply["capabilities"].update(syncProgressV1=True, snapshotLeases=1)
+
+        self.peer.mutate = change_capabilities
+        self.app.sync()
+        self.assertTrue(self.peer.body_ids)
+        self.assertFalse(any("syncProgress" in call for call in self.peer.calls))
+        self.assertFalse(self.peer.leases)
+
+    def test_invalid_body_stops_before_next_batch_and_reports_failure(self):
+        def damage(request, reply):
+            reply.get("capabilities", {}).update(syncProgressV1=True, syncFeedback=True)
+            if request["op"] == "readRecords":
+                reply["records"][-1]["data"] = ""
+
+        self.peer.publish([record(str(i)) for i in range(101)])
+        self.peer.mutate = damage
+        with self.assertRaisesRegex(ValueError, "record_hash_mismatch"):
+            self.app.sync()
+        self.assertEqual([call["syncProgress"] for call in self.peer.calls if "syncProgress" in call],
+                         [{"completed": 0, "total": 101}])
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "textFailed")
+        self.assertFalse(self.peer.leases)
+
     def test_initial_sync_and_only_new_or_changed_bodies_on_next_update(self):
         first = self.app.sync()
         self.assertEqual(first["requestedMode"], "incremental")

@@ -24,6 +24,8 @@ from progress import muted, report
 from platform_utils import is_windows, lock_file, unlock_file, secure_directory
 from incremental_sync import body_hash, body_json, fetch_records
 import data_root
+import audio_stream
+from audio_plan import record_audio_rate
 
 HERE = Path(__file__).resolve().parent
 AUDIO_CHUNK_BYTES = 262144
@@ -37,6 +39,11 @@ LARGE_AUDIO_CHUNK_BYTES = 1048576
 # several minutes on the phone.
 SNAPSHOT_PREPARATION_LIMIT_SECONDS = 30 * 60
 SNAPSHOT_PREPARATION_NOTICE_SECONDS = 30
+# Local file publication may run without network traffic for minutes. Only
+# negotiated, in-progress work needs an occasional lease-bound update.
+LIBRARY_PROGRESS_INTERVAL_SECONDS = 1.5
+LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS = 10
+LIBRARY_PROGRESS_TIMEOUT_SECONDS = 2
 # The phone's own preparation diagnostic is a `stage:code` pair such as
 # `projection:duplicate_highlight_record`. A fallback code can embed a Swift
 # type name, so the code allows printable ASCII. Anything else is not repeated.
@@ -67,9 +74,28 @@ class SnapshotPreparationFailed(ValueError):
         self.preparation_error = preparation_error if valid else None
 
 
+CONNECTION_HINTS = {
+    "audio_stream_interrupted": "Keep the access page open and repeat the same download to resume verified files.",
+    "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
+    "phone_connection_timed_out": "The phone did not respond in time. Keep access open and check the current address and port.",
+    "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
+    "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
+    "local_network_permission_denied": "Allow Local Network access for the desktop app or helper, then try discovery again.",
+    "local_network_discovery_failed": "Discovery failed. Check Local Network access, or use the address and port shown on the phone.",
+    "phone_service_not_found_keep_connection_page_open": "Keep access on in the foreground. If discovery is blocked, use the current address and port.",
+    "authentication_or_connection_failed": "Check access and network reachability first, then verify the phone and saved pairing.",
+    "awaiting_phone_or_wrong_password": "Check the current address and port before changing your pairing.",
+    "reconnect_requires_synced_phone": "No previously synced phone to verify. Pair locally with the current address and port.",
+    "snapshot_preparation_timed_out": "The phone was still preparing after 30 minutes. Check its status before retrying.",
+}
+
+
 def error_payload(error):
     """The JSON a failed command prints."""
-    payload = {"ok": False, "error": str(error)}
+    code = str(error)
+    payload = {"ok": False, "error": code}
+    if code in CONNECTION_HINTS:
+        payload["hint"] = CONNECTION_HINTS[code]
     preparation_error = getattr(error, "preparation_error", None)
     if preparation_error:
         payload["preparationError"] = preparation_error
@@ -283,7 +309,30 @@ class Auday:
             raise ValueError("not_paired: run pair in a local terminal")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def request(self, payload, timeout=15):
+    def reconnect(self, destination):
+        """Probe a proposed endpoint with the OS credential before changing any pairing metadata."""
+        with self.operation_lock:
+            self.config()  # A new library still needs interactive pairing.
+            if not self.metadata().get("sourceDeviceID"):
+                raise ValueError("reconnect_requires_synced_phone")
+            # Only endpoint fields may enter a new connection file.
+            config = {"peerToPeer": destination.get("peerToPeer") is True}
+            if destination.get("service"):
+                config["service"] = destination["service"]
+            else:
+                host, port = destination.get("host"), destination.get("port")
+                if not isinstance(host, str) or not host or type(port) is not int or not 0 < port < 65536:
+                    raise ValueError("missing_endpoint")
+                config.update(host=host, port=port)
+            status = self.request({"op": "status"}, destination=config)
+            if status.get("schemaVersion") != 1 or status.get("access") not in (
+                "text-only-read-only", "text-and-audio-read-only"
+            ):
+                raise ValueError("unsupported_protocol_or_access_scope")
+            atomic_json(self.root / "connection.json", config)
+            return {"ok": True, "status": "reconnected", "access": status["access"]}
+
+    def request(self, payload, timeout=15, *, destination=None):
         if self.snapshot_lease and payload.get("op") in (
             "list", "assets", "read", "recordChunk", "prepareAudio", "audio",
             "recordManifest", "readRecords",
@@ -294,7 +343,7 @@ class Auday:
         if self.transport:
             result = self.transport(payload)
         else:
-            config = self.config()
+            config = self.config() if destination is None else dict(destination)
             config.update(profile=self.keychain_account, request=payload, timeout=max(1, timeout - 5))
             if self.link is None:
                 self.link = LinkSession(bridge_command())
@@ -303,7 +352,7 @@ class Auday:
             except subprocess.TimeoutExpired:
                 # Its late answer must not be read as the next request's reply.
                 self.close_link(wait=0)
-                raise
+                raise ValueError("phone_connection_timed_out") from None
             try:
                 result = json.loads(reply)
             except (ValueError, TypeError):
@@ -320,7 +369,7 @@ class Auday:
 
     @contextmanager
     def snapshot_access(self, snapshot, capabilities, *, prepare_if_needed=False,
-                        prepared_lease=None):
+                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None):
         if self.snapshot_lease is not None:
             if self.snapshot_lease["snapshot"] != snapshot:
                 raise ValueError("snapshot_changed")
@@ -342,6 +391,7 @@ class Auday:
         if prepared_lease is None and capabilities.get("snapshotLeases") is not True:
             yield
             return
+        progress_capabilities = capabilities
         if prepared_lease is not None:
             reply = {"snapshot": snapshot, "lease": prepared_lease}
         else:
@@ -362,55 +412,92 @@ class Auday:
                     raise ValueError(failure) from None
                 # A lease acquired during preparation already protects this
                 # generation, including the interval before its first page.
+                progress_capabilities = status.get("capabilities", {})
                 reply = status if status.get("lease") is not None else self.request(request)
         token = reply.get("lease")
         if not valid_lease_token(token):
             raise ValueError("invalid_snapshot_lease")
+        feedback = text_sync and capabilities.get("syncFeedback") is True
+        saved = False
         try:
             if reply.get("snapshot") != snapshot:
                 raise ValueError("invalid_snapshot_lease")
-            self.snapshot_lease = {"snapshot": snapshot, "lease": token}
+            self.snapshot_lease = {
+                "snapshot": snapshot, "lease": token,
+                "reportsProgress": (
+                    isinstance(progress_capabilities, dict)
+                    and progress_capabilities.get("snapshotLeases") is True
+                    and progress_capabilities.get("syncProgressV1") is True
+                ),
+            }
             yield
+            saved = True  # The text transaction committed. Markdown publication is separate.
         finally:
+            deferred = text_sync and saved and self.snapshot_lease["reportsProgress"]
             self.snapshot_lease = None
-            self.release_snapshot_lease(token)
+            outcome = ("textSaved" if saved else "textFailed") if feedback else None
+            if capabilities.get("audioFeedbackV1") is True:
+                if preview:
+                    outcome = "preview"
+                elif audio_feedback is not None:
+                    outcome = audio_feedback.get("outcome", "audioFailed")
+            self.release_snapshot_lease(
+                token, outcome, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS if deferred else None,
+            )
 
-    def release_snapshot_lease(self, token):
+    def release_snapshot_lease(self, token, outcome=None, *, timeout=None):
         try:
             # Pending preparation may not have a snapshot identity yet.
-            self.request({"op": "releaseSnapshot", "lease": token})
+            request = {"op": "releaseSnapshot", "lease": token}
+            if outcome is not None:
+                request["syncResult"] = outcome
+            if timeout is None:
+                self.request(request)
+            else:
+                self.request(request, timeout=timeout)
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
-    def sync(self, mode="incremental"):
+    def sync(self, mode="incremental", *, prepared=None, asset_rows=None):
         if mode not in ("incremental", "full"):
             raise ValueError("invalid_sync_mode")
         with self.operation_lock:
             started = time.perf_counter()
             report("Checking phone status", force=True)
-            status = self.prepared_status()
+            status = self.prepared_status() if prepared is None else prepared
             prepared_at = time.perf_counter()
             capabilities = status.get("capabilities", {})
-            with self.snapshot_access(
-                status.get("snapshot"),
-                capabilities if isinstance(capabilities, dict) else {},
-                prepared_lease=status.get("lease"),
-            ):
-                result = self._sync(status, mode)
-            transferred_at = time.perf_counter()
-            try:
-                result["library"] = self.library()
-                result["libraryStatus"] = "ready"
-            except (OSError, ValueError, sqlite3.Error) as error:
-                # The verified source projection already committed. Keep a file
-                # maintenance failure separate and recover it offline next time.
-                report("Text sync saved; local file library needs an offline refresh", force=True)
-                result["libraryStatus"] = "failed"
-                result["libraryError"] = type(error).__name__
+            with ExitStack() as transfer:
+                transfer.enter_context(self.snapshot_access(
+                    status.get("snapshot"),
+                    capabilities if isinstance(capabilities, dict) else {},
+                    prepared_lease=status.get("lease"), text_sync=True,
+                ))
+                result = (self._sync(status, mode) if asset_rows is None
+                          else self._sync(status, mode, asset_rows=asset_rows))
+                lease = self.snapshot_lease
+                if lease and lease["reportsProgress"]:
+                    progress, publishing = self._library_progress(lease)
+                else:
+                    transfer.close()  # Preserve the original release order for older phones.
+                    progress, publishing = report, None
+                transferred_at = time.perf_counter()
+                try:
+                    result["library"] = self.library(progress=progress, publishing=publishing)
+                    result["libraryStatus"] = "ready"
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    report("Text sync saved; local file library needs an offline refresh", force=True)
+                    result["libraryStatus"] = "failed"
+                    result["libraryError"] = type(error).__name__
+                finally:
+                    # The database committed before publication. Even an interruption
+                    # while writing Markdown must not signal a failed text transfer.
+                    library_seconds = time.perf_counter() - transferred_at
+                    transfer.close()
             result["timings"] = {
                 "prepareSeconds": round(prepared_at - started, 3),
-                "transferAndCommitSeconds": round(transferred_at - prepared_at, 3),
-                "librarySeconds": round(time.perf_counter() - transferred_at, 3),
+                "transferAndCommitSeconds": round(time.perf_counter() - prepared_at - library_seconds, 3),
+                "librarySeconds": round(library_seconds, 3),
             }
             last_sync = {key: result[key] for key in (
                 "requestedMode", "effectiveMode", "fallbackReason", "downloadedRecords",
@@ -429,15 +516,55 @@ class Auday:
             result["lastSync"] = last_sync
             return result
 
-    def library(self, language=None):
+    def _library_progress(self, lease):
+        next_update = time.monotonic() + LIBRARY_PROGRESS_INTERVAL_SECONDS
+
+        def update(completed=None, total=None):
+            nonlocal next_update
+            if next_update is None:
+                return
+            started = time.monotonic()
+            if started < next_update:
+                return
+            # Best effort only. A single timeout or invalid reply disables the
+            # relay for this sync without interrupting local file publication.
+            next_update = None
+            try:
+                reply = self.request({
+                    "op": "status", "snapshot": lease["snapshot"], "lease": lease["lease"],
+                    "syncProgress": ({"phase": "publishing"} if completed is None
+                                     else {"completed": completed, "total": total}),
+                }, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+                return
+            if reply.get("snapshot") == lease["snapshot"]:
+                # Back off on slow links, keeping a margin for the phone's
+                # 20-second inactivity timer even after a slow reply.
+                now = time.monotonic()
+                interval = max(LIBRARY_PROGRESS_INTERVAL_SECONDS, 10 * (now - started))
+                next_update = now + min(LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS, interval)
+
+        def records(stage, completed=None, total=None, unit=None, force=False):
+            report(stage, completed, total, unit, force=force)
+            if (unit == "records" and type(completed) is int and type(total) is int
+                    and 0 < completed < total):
+                update(completed, total)
+
+        # Final validation and file publication share the same rate limiter,
+        # without inventing a denominator or printing per-file terminal output.
+        return records, update
+
+    def library(self, language=None, *, progress=None, publishing=None):
         from managed_library import maintain_library
         with self.operation_lock:
             return maintain_library(
-                self.root / "library.sqlite", self.root / "library", language=language, progress=report,
+                self.root / "library.sqlite", self.root / "library", language=language,
+                progress=progress or report, publishing=publishing,
             )
 
-    def _sync(self, status, mode="incremental"):
-        snapshot = status["snapshot"]
+    @staticmethod
+    def validate_status(status):
+        snapshot = status.get("snapshot")
         if (
             not isinstance(status.get("sourceDeviceID"), str)
             or not status["sourceDeviceID"]
@@ -462,12 +589,85 @@ class Auday:
             raise ValueError("invalid_capabilities")
         if type(status.get("snapshotCurrent", False)) is not bool:
             raise ValueError("invalid_snapshot_freshness")
-        return self._sync_snapshot(status, mode)
 
-    def _sync_snapshot(self, status, mode="incremental"):
+    def _sync(self, status, mode="incremental", *, asset_rows=None):
+        self.validate_status(status)
+        return self._sync_snapshot(status, mode, asset_rows=asset_rows)
+
+    @staticmethod
+    def validate_assets(asset_rows, capabilities):
+        for row in asset_rows:
+            if row.get("preparation") == "on-demand":
+                if capabilities.get("onDemandAudio") is not True or not re.fullmatch(
+                    "[0-9a-f]{64}", str(row.get("contentRevision", ""))
+                ):
+                    raise ValueError("invalid_on_demand_asset")
+                continue
+            if (
+                type(row.get("size")) is not int
+                or row["size"] < 0
+                or not re.fullmatch("[0-9a-f]{64}", str(row.get("sha256", "")))
+            ):
+                raise ValueError("invalid_asset_metadata")
+
+    def fetch_assets(self, status, *, preview=False):
+        """Fetch metadata only, bound to the exact snapshot being offered."""
+        self.validate_status(status)
+        preview = preview and status.get("capabilities", {}).get("audioFeedbackV1") is True
+        total = status["assetCount"]
+        rows = []
+        if total:
+            report("Checking the audio catalogue", 0, total, "assets", force=True)
+        while len(rows) < total:
+            request = {"op": "assets", "offset": len(rows), "snapshot": status["snapshot"]}
+            if preview:
+                request["syncResult"] = "preview"
+            reply = self.request(request)
+            if reply.get("snapshot") != status["snapshot"] or reply.get("sourceDeviceID") != status["sourceDeviceID"]:
+                raise ValueError("snapshot_changed")
+            page = reply.get("assets")
+            if not isinstance(page, list) or not 0 < len(page) <= 100 or len(rows) + len(page) > total:
+                raise ValueError("invalid_page")
+            rows.extend(page)
+            report("Checking the audio catalogue", len(rows), total, "assets")
+            offset = reply.get("nextOffset")
+            if offset is None:
+                break
+            if type(offset) is not int or offset != len(rows) or offset >= total:
+                raise ValueError("invalid_cursor")
+        if len(rows) != total:
+            raise ValueError("incomplete_snapshot")
+        if (any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows)
+                or len({row["id"] for row in rows}) != len(rows)):
+            raise ValueError("duplicate_or_missing_id")
+        self.validate_assets(rows, status.get("capabilities", {}))
+        return rows
+
+    def _cached_assets(self):
+        result = {}
+        for identity, body in self.db.execute("SELECT id,body FROM assets"):
+            try:
+                asset = json.loads(body)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(asset, dict) and asset.get("id") == identity:
+                result[identity] = asset
+        return result
+
+    def _sync_snapshot(self, status, mode="incremental", *, asset_rows=None):
         snapshot = status["snapshot"]
         capabilities = status.get("capabilities", {})
         previous = self.metadata()
+        old_assets = self._cached_assets()
+        catalogue_intact = (len(old_assets) == status["assetCount"]
+                            and self.db.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == len(old_assets))
+        if asset_rows is not None:
+            # A correct row count alone cannot prove that the approved catalogue
+            # is the one the later audio batch will read from SQLite.
+            catalogue_intact = catalogue_intact and all(
+                row["id"] in old_assets and all(old_assets[row["id"]].get(k) == v for k, v in row.items())
+                for row in asset_rows
+            )
         incremental = capabilities.get("incrementalRecords") is True
         mode_result = {
             "requestedMode": mode,
@@ -484,7 +684,7 @@ class Auday:
             and previous.get("assetCount") == status["assetCount"]
             and previous.get("access") == status["access"]
             and self.cached_records_intact(status["recordCount"])
-            and self.db.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == status["assetCount"]
+            and catalogue_intact
         ):
             source_freshness = self.final_source_freshness(status)
             with self.db:
@@ -504,7 +704,10 @@ class Auday:
                 "deletedRecords": 0,
                 "audioDownloaded": False,
             }
-        record_rows, asset_rows, staged_records = [], [], []
+        catalogue_ready = asset_rows is not None
+        record_rows, staged_records = [], []
+        if not catalogue_ready:
+            asset_rows = []
         fingerprints = {}
         downloaded, reused = status["recordCount"], 0
         if incremental:
@@ -513,7 +716,7 @@ class Auday:
             ("list", "records", record_rows),
             ("assets", "assets", asset_rows),
         ]:
-            if op == "list" and incremental:
+            if (op == "list" and incremental) or (op == "assets" and catalogue_ready):
                 continue
             offset = 0
             total = status["recordCount" if op == "list" else "assetCount"]
@@ -567,19 +770,7 @@ class Auday:
                 "audioAssetID" in row or "audioAssetIDs" in row
             ):
                 raise ValueError("text_scope_contains_audio_reference")
-        for row in asset_rows:
-            if row.get("preparation") == "on-demand":
-                if capabilities.get("onDemandAudio") is not True or not re.fullmatch(
-                    "[0-9a-f]{64}", str(row.get("contentRevision", ""))
-                ):
-                    raise ValueError("invalid_on_demand_asset")
-                continue
-            if (
-                type(row.get("size")) is not int
-                or row["size"] < 0
-                or not re.fullmatch("[0-9a-f]{64}", str(row.get("sha256", "")))
-            ):
-                raise ValueError("invalid_asset_metadata")
+        self.validate_assets(asset_rows, capabilities)
         # Commit only after the full manifest/projection and all bodies verify.
         # Remove stale query rows, never downloaded files or user-created work.
         before_rows = {row[0]: row for row in self.db.execute("SELECT id,kind,text,date,body FROM records")}
@@ -599,10 +790,6 @@ class Auday:
             "assetCount": len(asset_rows),
             "capabilities": capabilities,
             **source_freshness,
-        }
-        old_assets = {
-            row[0]: json.loads(row[1])
-            for row in self.db.execute("SELECT id,body FROM assets")
         }
         asset_rows = [
             {**old_assets[row["id"]], **row}
@@ -634,7 +821,8 @@ class Auday:
                 [(identity, *fingerprint) for identity, fingerprint in fingerprints.items()],
             )
             asset_ids = {row["id"] for row in asset_rows}
-            self.db.executemany("DELETE FROM assets WHERE id=?", [(identity,) for identity in set(old_assets) - asset_ids])
+            existing_ids = {row[0] for row in self.db.execute("SELECT id FROM assets")}
+            self.db.executemany("DELETE FROM assets WHERE id=?", [(identity,) for identity in existing_ids - asset_ids])
             self.db.executemany(
                 "INSERT OR REPLACE INTO assets VALUES(?,?)",
                 [(r["id"], json.dumps(r, ensure_ascii=False)) for r in asset_rows if old_assets.get(r["id"]) != r],
@@ -918,6 +1106,11 @@ class Auday:
             if status.get("snapshot") != snapshot:
                 raise ValueError("snapshot_changed") from None
             reply = self.request(request, timeout=90)
+        result = self.accept_prepared_audio(asset, snapshot, reply)
+        report("Requested audio ready")
+        return result
+
+    def accept_prepared_audio(self, asset, snapshot, reply):
         ready = reply.get("asset")
         if (
             reply.get("snapshot") != snapshot
@@ -925,7 +1118,8 @@ class Auday:
             or ready.get("id") != asset["id"]
             or type(ready.get("size")) is not int
             or ready["size"] <= 0
-            or not re.fullmatch("[0-9a-f]{64}", str(ready.get("sha256", "")))
+            or not isinstance(ready.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", ready["sha256"])
             or ready.get("mime") not in ("audio/mp4", "audio/wav", "audio/x-wav", "audio/x-caf", "audio/aac")
             or not isinstance(ready.get("timeline"), list)
             or not ready["timeline"]
@@ -946,17 +1140,31 @@ class Auday:
                 raise ValueError("invalid_prepared_audio_timeline") from None
             if recorded.tzinfo is None:
                 raise ValueError("invalid_prepared_audio_timeline")
-        asset = {**asset, **ready}
+        # A prepared descriptor cannot alter the catalogue revision or identity.
+        asset = {**asset, **{key: ready[key] for key in ("size", "mime", "sha256", "duration", "timeline")
+                             if key in ready}}
         with self.db:
             self.db.execute("UPDATE assets SET body=? WHERE id=?", (json.dumps(asset), asset["id"]))
-        report("Requested audio ready")
         return asset
+
+    @staticmethod
+    def supports_stream(metadata):
+        caps = metadata.get("capabilities", {})
+        return (metadata.get("access") == "text-and-audio-read-only"
+                and all(caps.get(k) is True for k in ("audioStreamV1", "snapshotLeases", "onDemandAudio")))
 
     def audio(self, identity):
         with self.operation_lock:
-            return self._audio(identity)
+            if not self.supports_stream(self.metadata()) or self.transport:
+                return self._audio(identity)
+            result = self.audio_batch([identity], _single=True)
+            if result["stopped"]:
+                raise ValueError(result["stopped"])
+            if result["failed"]:
+                raise ValueError(result["failed"][0]["error"])
+            return result["assets"][0]
 
-    def audio_batch(self, identities=None):
+    def audio_batch(self, identities=None, *, _single=False, verified=None):
         """Fetch several assets in one operation; None means the whole catalogue.
 
         One lock, link session and snapshot lease serve every asset. Verified
@@ -967,34 +1175,54 @@ class Auday:
         with self.operation_lock, ExitStack() as lease:
             started = time.perf_counter()
             # An empty text-only catalogue is a refused scope, not a finished batch.
-            self.audio_scope(self.metadata())
+            metadata = self.metadata()
+            self.audio_scope(metadata)
+            streaming = self.supports_stream(metadata) and self.transport is None
             listed = identities is not None
             if listed:
                 identities = list(dict.fromkeys(identities))
             else:
                 identities = [row[0] for row in self.db.execute("SELECT id FROM assets ORDER BY id")]
-            assets, failed, stopped, stopped_reason = [], [], None, None
-            downloaded = cached = transferred = 0
-            for index, identity in enumerate(identities):
-                report("Fetching audio assets", index, len(identities), "assets")
-                try:
-                    with muted():
-                        result = self._audio(identity, lease)
-                except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error,
-                        subprocess.SubprocessError) as error:
-                    message = str(error) if isinstance(error, ValueError) else type(error).__name__
-                    if message.split(":", 1)[0] not in ASSET_FAILURES:
-                        stopped = message
-                        stopped_reason = getattr(error, "preparation_error", None)
-                        break
-                    failed.append({"id": identity, "error": message})
-                    continue
-                if result["cacheHit"]:
-                    cached += 1
-                else:
-                    downloaded += 1
-                    transferred += result["transferredBytes"]
-                assets.append({"id": identity, "path": result["path"], "cacheHit": result["cacheHit"]})
+            saved, failed, feedback = {}, [], {}
+            stopped = stopped_reason = None
+            try:
+                if streaming and identities:
+                    try:
+                        audio_stream.download(self, metadata, identities, lease, feedback, saved, failed,
+                                              command=bridge_command, hash_file=sha, publish_json=atomic_json,
+                                              grouped=not listed, verified=verified)
+                    except audio_stream.StreamUnavailable:
+                        # The saved catalogue may predate a phone downgrade. Fall
+                        # back only on an explicit rejection before any stream body.
+                        streaming = False
+                        saved.clear()
+                        failed.clear()
+                if not streaming:
+                    for index, identity in enumerate(identities):
+                        report("Fetching audio assets", index, len(identities), "assets")
+                        try:
+                            with muted():
+                                saved[identity] = self._audio(identity, lease)
+                        except ValueError as error:
+                            if str(error).split(":", 1)[0] not in ASSET_FAILURES:
+                                raise
+                            failed.append({"id": identity, "error": str(error)})
+            except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                stopped = str(error) if isinstance(error, ValueError) else type(error).__name__
+                stopped_reason = getattr(error, "preparation_error", None)
+            cached = sum(item["cacheHit"] for item in saved.values())
+            downloaded = len(saved) - cached
+            transferred = sum(item.get("transferredBytes", 0) for item in saved.values())
+            if stopped or failed:
+                feedback["outcome"] = "audioPartial" if saved else "audioFailed"
+            else:
+                feedback["outcome"] = "audioSaved"
+            lease.close()
+            elapsed = time.perf_counter() - started
+            # Tiny transfers and cache-heavy checks measure setup or local disk speed.
+            if not stopped and not failed and transferred >= 8 * 1024 * 1024 and downloaded >= cached:
+                record_audio_rate(self, streaming=streaming, source_device_id=metadata.get("sourceDeviceID"),
+                                  downloaded_bytes=transferred, seconds=elapsed)
             finished = downloaded + cached + len(failed)
             report("Fetching audio assets", finished, len(identities), "assets", force=True)
             summary = {
@@ -1002,15 +1230,21 @@ class Auday:
                 "failed": failed, "stopped": stopped, "remaining": len(identities) - finished,
                 "complete": stopped is None and not failed,
                 "bytesDownloaded": transferred,
-                "seconds": round(time.perf_counter() - started, 3),
+                "seconds": round(elapsed, 3),
+                "transport": "cache" if cached == len(identities) else "stream-v1" if streaming else "chunks",
                 "directory": str(self.root / "audio"),
             }
+            if stopped in CONNECTION_HINTS:
+                summary["hint"] = CONNECTION_HINTS[stopped]
             if stopped_reason:
                 summary["preparationError"] = stopped_reason
             if listed:
                 # A whole catalogue can be hundreds of paths; each saved file's
                 # adjacent .asset.json already identifies it.
-                summary["assets"] = assets
+                summary["assets"] = [
+                    saved[key] if _single else {"id": key, "path": saved[key]["path"], "cacheHit": saved[key]["cacheHit"]}
+                    for key in identities if key in saved
+                ]
             return summary
 
     @staticmethod
@@ -1101,7 +1335,7 @@ class Auday:
                     code = str(error)
                     if length > AUDIO_CHUNK_BYTES and code in (
                         "invalid_range", "awaiting_phone_or_wrong_password",
-                        "authentication_or_connection_failed",
+                        "authentication_or_connection_failed", "phone_connection_timed_out",
                     ):
                         # The phone no longer accepts the size it advertised at
                         # the last sync, or the link could not carry the larger
@@ -1220,6 +1454,21 @@ def bridge_command():
     return [str(bridge())]
 
 
+def bridge_result(command):
+    # Inherit the controlling terminal for hidden pairing. Consume only JSON
+    # stdout so that failures never print a second error containing arguments.
+    result = subprocess.run(command, stdout=subprocess.PIPE)
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("connection_failed") from None
+    if not isinstance(payload, dict):
+        raise ValueError("connection_failed")
+    if result.returncode or payload.get("ok") is False:
+        raise ValueError(payload.get("error", "connection_failed"))
+    return payload
+
+
 def main():
     if is_windows():
         for stream in (sys.stdout, sys.stderr):
@@ -1239,16 +1488,20 @@ def main():
                                  help="Return later commands to AUDAY_HOME or the platform default")
     discover = commands.add_parser("discover")
     discover.add_argument("--peer-to-peer", action="store_true")
-    for name in ["pair", "pair-window"]:
+    for name in ["pair", "pair-window", "reconnect"]:
         pair = commands.add_parser(name)
         target = pair.add_mutually_exclusive_group(required=True)
         target.add_argument("--service")
         target.add_argument("--host")
         pair.add_argument("--port", type=int)
         pair.add_argument("--peer-to-peer", action="store_true")
-        pair.add_argument("--new-library", action="store_true",
-                          help="Start a separate library here even though this profile exists under another data root")
+        if name != "reconnect":
+            pair.add_argument("--new-library", action="store_true",
+                              help="Start a separate library here even though this profile exists under another data root")
     sync = commands.add_parser("sync")
+    sync.add_argument("--audio", choices=["all", "on-demand"],
+                      help="Confirm all missing recordings or defer audio. Otherwise ask before syncing.")
+    sync.add_argument("--expected-snapshot", help="Limit this choice to a previously previewed snapshot")
     sync.add_argument("--mode", choices=["incremental", "full"], default="incremental",
                       help="Reuse verified unchanged records by default; full downloads all text again")
     library = commands.add_parser("library", help="Maintain readable files from the saved library, without the phone")
@@ -1353,11 +1606,11 @@ def main():
         ))
         return
     if args.command == "discover":
-        subprocess.run(
-            bridge_command() + ["discover"]
-            + (["--peer-to-peer"] if args.peer_to_peer else []),
-            check=True,
-        )
+        result = bridge_result(bridge_command() + ["discover"]
+                               + (["--peer-to-peer"] if args.peer_to_peer else []))
+        if result.get("services") == []:
+            result["hint"] = CONNECTION_HINTS["phone_service_not_found_keep_connection_page_open"]
+        dump(result)
         return
     if args.command == "export":
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.profile):
@@ -1385,17 +1638,17 @@ def main():
             result = semantic_search.search(root, args.query, args.kind, args.date, args.limit)
         dump(result)
         return
-    if args.command in ("pair", "pair-window", "sync"):
+    if args.command in ("pair", "pair-window", "sync", "reconnect"):
         # Ask before Auday() creates a profile folder and an empty library here.
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.profile):
             raise ValueError("invalid_profile_name")
-        if args.command == "sync":
+        if args.command in ("sync", "reconnect"):
             data_root.ensure_paired_here(args.home, args.profile)
         else:
             data_root.ensure_single_library(args.home, args.profile, args.new_library)
     app = Auday(args.home, args.profile)
     try:
-        if args.command in ["pair", "pair-window"]:
+        if args.command in ["pair", "pair-window", "reconnect"]:
             if args.command == "pair-window":
                 bridge_command()
                 command = [
@@ -1436,7 +1689,7 @@ def main():
                     }
                 )
                 return
-            command = bridge_command() + ["pair", "--profile", app.keychain_account]
+            command = ["pair", "--profile", app.keychain_account]
             config = {}
             if args.service:
                 command += ["--service", args.service]
@@ -1449,10 +1702,22 @@ def main():
             if args.peer_to_peer:
                 command += ["--peer-to-peer"]
             config["peerToPeer"] = args.peer_to_peer
-            subprocess.run(command, check=True)
-            atomic_json(app.root / "connection.json", config)
+            if args.command == "reconnect":
+                dump(app.reconnect(config))
+            else:
+                with app.operation_lock:
+                    paired = bridge_result(bridge_command() + command)
+                    if paired.get("ok") is not True:
+                        raise ValueError("pair_failed")
+                    atomic_json(app.root / "connection.json", config)
+                    dump(paired)
         elif args.command == "sync":
-            dump(app.sync(mode=args.mode))
+            from sync_choices import sync_workflow
+            result = sync_workflow(app, mode=args.mode, audio=args.audio, expected_snapshot=args.expected_snapshot,
+                                   interactive=sys.stdin.isatty() and sys.stderr.isatty())
+            dump(result)
+            if result.get("complete") is False:
+                sys.exit(1)
         elif args.command == "library":
             dump(app.library(language=args.language))
         elif args.command == "status":

@@ -11,4 +11,5 @@ This repository distributes the Auday desktop skill. Keep every commit suitable 
 - On macOS, install hooks with `sh tools/git/install-hooks.sh`. Run `tools/verify_public.py` and relevant Python tests with the selected platform's supported interpreter. Run `swift test --package-path scripts/link` for native macOS changes, and validate Windows runtime changes on both x64 and ARM64 Windows CI; a Mac test or emulated x64 run does not prove native Windows ARM64 support.
 - Public repository and collaboration text is English. Respond to users in their preferred language.
 - Keep source validation, simulator checks, physical-device testing, and published app support as separate claims.
+- Use `develop` for ongoing work and internal testing. Target development pull requests there. Keep `main` for releases. Merge the tested `develop` branch into `main` only after confirming the corresponding Auday app update is available to users and the release is authorized.
 - Do not publish a release or change repository visibility without explicit authorization.

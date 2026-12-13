@@ -132,9 +132,10 @@ def fetch_records(app, status, mode, staged_records):
     completed = 0
     for batch in record_batches(pending):
         expected = {item["id"]: item["recordTransfer"] for item in batch}
-        reply = app.request({
-            "op": "readRecords", "snapshot": status["snapshot"], "ids": list(expected),
-        })
+        request = {"op": "readRecords", "snapshot": status["snapshot"], "ids": list(expected)}
+        if app.snapshot_lease and app.snapshot_lease["reportsProgress"]:
+            request["syncProgress"] = {"completed": completed, "total": len(pending)}
+        reply = app.request(request)
         check_reply(reply, status)
         received = reply.get("records")
         if not isinstance(received, list) or len(received) != len(batch):
