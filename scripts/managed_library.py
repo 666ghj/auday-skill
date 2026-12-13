@@ -290,7 +290,7 @@ def _retire_pending(root):
     os.replace(_path(root, ".pending"), target)
 
 
-def _apply_pending(root):
+def _apply_pending(root, publishing=None):
     pending = _path(root, ".pending")
     plan_path = _path(root, ".pending/plan.json")
     if not pending.exists():
@@ -308,9 +308,18 @@ def _apply_pending(root):
     manifest = _validate_manifest(plan.get("manifest"))
     transaction = plan["transaction"]
     committed = _load_manifest(root) == manifest
+
+    def tracked(items):
+        # A callback can report ongoing work before each file. It receives no
+        # paths or contents, and never splits a preserve-and-replace operation.
+        for item in items:
+            if publishing:
+                publishing()
+            yield item
+
     # Validate every staged byte before changing the first live file. Once the
     # commit marker is published, cleanup itself may safely resume without them.
-    for relative, change in plan["writes"].items():
+    for relative, change in tracked(plan["writes"].items()):
         if (not _managed_path(relative) or not isinstance(change, dict)
                 or not re.fullmatch(r"[0-9]+", str(change.get("stage", "")))
                 or relative not in manifest["files"]
@@ -320,10 +329,10 @@ def _apply_pending(root):
         stage = _path(root, ".pending/" + change["stage"])
         if not committed and _digest_file(stage) != manifest["files"][relative]:
             raise ValueError("library_staging_hash_mismatch")
-    for relative, previous in plan["removes"].items():
+    for relative, previous in tracked(plan["removes"].items()):
         if not _managed_path(relative) or relative in manifest["files"] or not HEX.fullmatch(str(previous)):
             raise ValueError("invalid_library_transaction")
-    for relative, change in (plan["writes"] if not committed else {}).items():
+    for relative, change in tracked((plan["writes"] if not committed else {}).items()):
         target = _path(root, relative)
         actual = _digest_file(target)
         wanted = manifest["files"][relative]
@@ -334,20 +343,20 @@ def _apply_pending(root):
             _preserve(root, relative, category, transaction, actual)
         stage = _path(root, ".pending/" + change["stage"])
         _atomic_bytes(target, stage.read_bytes())
-    for relative in (plan["removes"] if not committed else {}):
+    for relative in tracked(plan["removes"] if not committed else {}):
         source = _path(root, relative)
         actual = _digest_file(source)
         if actual is not None:
             _preserve(root, relative, "archive", transaction, actual)
     # The marker is last. A failed earlier step leaves the durable plan intact.
     if not committed:
-        for relative, digest in manifest["files"].items():
+        for relative, digest in tracked(manifest["files"].items()):
             if _digest_file(_path(root, relative)) != digest:
                 raise ValueError("library_files_changed_during_update")
         _atomic_bytes(_path(root, "manifest.json"), _json(manifest))
     # Delete only the files described by our validated plan, never arbitrary
     # extra files in the reserved transaction directory.
-    for stage in {change["stage"] for change in plan["writes"].values()}:
+    for stage in tracked({change["stage"] for change in plan["writes"].values()}):
         _path(root, ".pending/" + stage).unlink(missing_ok=True)
     plan_path.unlink()
     if not any(pending.iterdir()):
@@ -357,7 +366,7 @@ def _apply_pending(root):
     return True
 
 
-def maintain_library(database, destination, language=None, progress=None):
+def maintain_library(database, destination, language=None, progress=None, *, publishing=None):
     """Refresh a durable file view offline; return separate file-library status.
 
     Call this after the SQLite sync commits, or alone to migrate an existing
@@ -385,10 +394,10 @@ def maintain_library(database, destination, language=None, progress=None):
             # that incomplete plan and rebuild from the current SQLite copy.
             _retire_pending(root)
             recovered = True
-        return _maintain_locked(database, root, language, progress, recovered)
+        return _maintain_locked(database, root, language, progress, recovered, publishing)
 
 
-def _maintain_locked(database, root, language, progress, recovered):
+def _maintain_locked(database, root, language, progress, recovered, publishing):
     previous = _load_manifest(root)
     language = language or (previous.get("language", "en") if previous else "en")
     old_files = previous["files"] if previous else {}
@@ -451,6 +460,8 @@ def _maintain_locked(database, root, language, progress, recovered):
         groups = []
         updated_groups = 0
         for (day, kind), entries in sorted(group_entries.items()):
+            if publishing:
+                publishing()
             relative = f"records/{day}/{kind}/index.md"
             if stage(relative, _group_index(day, kind, entries, language)):
                 updated_groups += 1
@@ -475,7 +486,7 @@ def _maintain_locked(database, root, language, progress, recovered):
             plan = {"schemaVersion": SCHEMA_VERSION, "transaction": transaction,
                     "manifest": manifest, "writes": writes, "removes": removes}
             _atomic_bytes(_path(root, ".pending/plan.json"), _json(plan))
-            _apply_pending(root)
+            _apply_pending(root, publishing)
         # User space is deliberately not included in the managed manifest.
         notes = _path(root, "notes")
         if not notes.exists():

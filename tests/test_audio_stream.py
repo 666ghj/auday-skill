@@ -30,6 +30,8 @@ class StreamTests(unittest.TestCase):
         self.phone = SyntheticPhone({"a": b"A" * 9001, "b": b"B" * 8000}, leases=True)
         self.releases = []
         self.sent = []
+        self.progress = []
+        self.progress_capability = False
         self.data = lambda i, part: part
         self.modify = lambda header: header
         self.done = frame
@@ -59,6 +61,8 @@ class StreamTests(unittest.TestCase):
         result = self.phone(request)
         if "capabilities" in result:
             result["capabilities"].update(audioStreamV1=True, audioFeedbackV1=True)
+            if self.progress_capability:
+                result["capabilities"]["syncProgressV1"] = self.progress_capability
         return result
 
     @contextmanager
@@ -67,6 +71,7 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(request["lease"], self.app.snapshot_lease["lease"])
         self.assertEqual(request["snapshot"], self.phone.snapshot)
         self.sent.append(request["items"])
+        self.progress.append(request.get("syncProgress"))
         base = dict(ok=True, sourceDeviceID="synthetic-phone", snapshot=self.phone.snapshot)
         if self.fatal:
             yield io.BytesIO(frame(dict(ok=False, error=self.fatal)))
@@ -89,6 +94,7 @@ class StreamTests(unittest.TestCase):
 
     def test_single_reuses_original_cache_path_and_stays_offline(self):
         item = self.app.audio("a")
+        self.assertEqual(self.progress, [None])
         self.assertEqual(self.releases, ["audioSaved"])
         self.assertFalse(item["cacheHit"])
         file = Path(item["path"])
@@ -97,6 +103,20 @@ class StreamTests(unittest.TestCase):
         self.phone.offline = True
         self.assertTrue(self.app.audio("a")["cacheHit"])
         self.assertEqual(len(self.sent), 1)
+
+    def test_progress_excludes_verified_cache_and_counts_failed_files_in_previous_batches(self):
+        self.progress_capability = True
+        self.phone.bodies.update({f"c{i:02d}": b"clip" for i in range(65)})
+        self.app.sync(mode="full")
+        self.app.audio("a")
+        self.assertEqual(self.progress, [{"completed": 0, "total": 1}])
+        self.progress.clear()
+        self.phone.unavailable.add("b")
+        result = self.app.audio_batch()
+        self.assertEqual(result["downloaded"], 65)
+        self.assertEqual(result["failed"], [{"id": "b", "error": "audio_unavailable"}])
+        self.assertEqual(self.progress, [{"completed": 0, "total": 66}, {"completed": 64, "total": 66}])
+        self.assertEqual(self.releases[-1], "audioPartial")
 
     def test_stream_resume_rechecks_prefix_and_never_publishes_a_truncation(self):
         self.done = lambda _: b""

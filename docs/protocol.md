@@ -86,6 +86,35 @@ Release alone never implies success. The file library, audio, and semantic
 index have separate results on the computer. A missing report does not
 invalidate the desktop copy.
 
+### Optional phase progress
+
+When the phone advertises both `syncProgressV1` and `snapshotLeases`, a
+client holding a lease for the requested snapshot can include
+`"syncProgress":{"completed":100,"total":250}` in these requests.
+Both counts are integers with `0 <= completed < total`. They refer to
+one phase of one sync. Ignore invalid hints. Never use them to select
+content, decide whether to retry, or infer that a file was saved.
+
+| Operation | Unit | Meaning |
+| --- | --- | --- |
+| `readRecords` | Pending text records | Verified records before this batch, excluding reused bodies |
+| `audioStream` | Pending recordings | Items processed in earlier batches, including failed attempts and excluding cache hits |
+| `status` with `snapshot` and `lease` | Library records | Records processed while preparing readable files after the SQLite commit |
+
+The phone can derive catalogue progress from page offsets, advance the
+audio count within a batch, and count bytes sent after the accepted
+resume offset for a single recording. The desktop sends no additional
+requests for text or audio batches. While building a large file library
+it may send occasional status updates over the same authenticated link.
+While validating and publishing the staged files the client may send
+`"syncProgress":{"phase":"publishing"}` on the same leased `status` request.
+This shows activity without asserting a percentage or save result.
+This client waits at least 1.5 seconds between updates, backs off on slow
+connections and stops reporting after an error. Offline file maintenance
+does not contact the phone. The final `syncResult` is independent of
+progress. A phone without the capability receives the original requests
+and the text lease is released before file maintenance.
+
 The 2 MiB frame limit applies to each message, not an entire logical record. A record that cannot fit inline is represented in `list`/`read` as:
 
 ```json

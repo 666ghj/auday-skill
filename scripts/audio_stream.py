@@ -180,6 +180,8 @@ def download(app, metadata, identities, stack, feedback, saved, failed, *, comma
         items = [request_item(app.root, asset) for asset in batch]
         request = {"op": "audioStream", "snapshot": snapshot,
                    "lease": app.snapshot_lease["lease"], "items": items}
+        if app.snapshot_lease["reportsProgress"]:
+            request["syncProgress"] = {"completed": n, "total": len(pending)}
         started = time.perf_counter()
         with open_stream(command(), config, request) as reader:
             for k, (item, asset) in enumerate(zip(items, batch)):

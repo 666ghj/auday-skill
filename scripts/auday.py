@@ -39,6 +39,11 @@ LARGE_AUDIO_CHUNK_BYTES = 1048576
 # several minutes on the phone.
 SNAPSHOT_PREPARATION_LIMIT_SECONDS = 30 * 60
 SNAPSHOT_PREPARATION_NOTICE_SECONDS = 30
+# Local file publication may run without network traffic for minutes. Only
+# negotiated, in-progress work needs an occasional lease-bound update.
+LIBRARY_PROGRESS_INTERVAL_SECONDS = 1.5
+LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS = 10
+LIBRARY_PROGRESS_TIMEOUT_SECONDS = 2
 # The phone's own preparation diagnostic is a `stage:code` pair such as
 # `projection:duplicate_highlight_record`. A fallback code can embed a Swift
 # type name, so the code allows printable ASCII. Anything else is not repeated.
@@ -386,6 +391,7 @@ class Auday:
         if prepared_lease is None and capabilities.get("snapshotLeases") is not True:
             yield
             return
+        progress_capabilities = capabilities
         if prepared_lease is not None:
             reply = {"snapshot": snapshot, "lease": prepared_lease}
         else:
@@ -406,6 +412,7 @@ class Auday:
                     raise ValueError(failure) from None
                 # A lease acquired during preparation already protects this
                 # generation, including the interval before its first page.
+                progress_capabilities = status.get("capabilities", {})
                 reply = status if status.get("lease") is not None else self.request(request)
         token = reply.get("lease")
         if not valid_lease_token(token):
@@ -415,10 +422,18 @@ class Auday:
         try:
             if reply.get("snapshot") != snapshot:
                 raise ValueError("invalid_snapshot_lease")
-            self.snapshot_lease = {"snapshot": snapshot, "lease": token}
+            self.snapshot_lease = {
+                "snapshot": snapshot, "lease": token,
+                "reportsProgress": (
+                    isinstance(progress_capabilities, dict)
+                    and progress_capabilities.get("snapshotLeases") is True
+                    and progress_capabilities.get("syncProgressV1") is True
+                ),
+            }
             yield
             saved = True  # The text transaction committed. Markdown publication is separate.
         finally:
+            deferred = text_sync and saved and self.snapshot_lease["reportsProgress"]
             self.snapshot_lease = None
             outcome = ("textSaved" if saved else "textFailed") if feedback else None
             if capabilities.get("audioFeedbackV1") is True:
@@ -426,15 +441,20 @@ class Auday:
                     outcome = "preview"
                 elif audio_feedback is not None:
                     outcome = audio_feedback.get("outcome", "audioFailed")
-            self.release_snapshot_lease(token, outcome)
+            self.release_snapshot_lease(
+                token, outcome, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS if deferred else None,
+            )
 
-    def release_snapshot_lease(self, token, outcome=None):
+    def release_snapshot_lease(self, token, outcome=None, *, timeout=None):
         try:
             # Pending preparation may not have a snapshot identity yet.
             request = {"op": "releaseSnapshot", "lease": token}
             if outcome is not None:
                 request["syncResult"] = outcome
-            self.request(request)
+            if timeout is None:
+                self.request(request)
+            else:
+                self.request(request, timeout=timeout)
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
@@ -447,27 +467,37 @@ class Auday:
             status = self.prepared_status() if prepared is None else prepared
             prepared_at = time.perf_counter()
             capabilities = status.get("capabilities", {})
-            with self.snapshot_access(
-                status.get("snapshot"),
-                capabilities if isinstance(capabilities, dict) else {},
-                prepared_lease=status.get("lease"), text_sync=True,
-            ):
+            with ExitStack() as transfer:
+                transfer.enter_context(self.snapshot_access(
+                    status.get("snapshot"),
+                    capabilities if isinstance(capabilities, dict) else {},
+                    prepared_lease=status.get("lease"), text_sync=True,
+                ))
                 result = (self._sync(status, mode) if asset_rows is None
                           else self._sync(status, mode, asset_rows=asset_rows))
-            transferred_at = time.perf_counter()
-            try:
-                result["library"] = self.library()
-                result["libraryStatus"] = "ready"
-            except (OSError, ValueError, sqlite3.Error) as error:
-                # The verified source projection already committed. Keep a file
-                # maintenance failure separate and recover it offline next time.
-                report("Text sync saved; local file library needs an offline refresh", force=True)
-                result["libraryStatus"] = "failed"
-                result["libraryError"] = type(error).__name__
+                lease = self.snapshot_lease
+                if lease and lease["reportsProgress"]:
+                    progress, publishing = self._library_progress(lease)
+                else:
+                    transfer.close()  # Preserve the original release order for older phones.
+                    progress, publishing = report, None
+                transferred_at = time.perf_counter()
+                try:
+                    result["library"] = self.library(progress=progress, publishing=publishing)
+                    result["libraryStatus"] = "ready"
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    report("Text sync saved; local file library needs an offline refresh", force=True)
+                    result["libraryStatus"] = "failed"
+                    result["libraryError"] = type(error).__name__
+                finally:
+                    # The database committed before publication. Even an interruption
+                    # while writing Markdown must not signal a failed text transfer.
+                    library_seconds = time.perf_counter() - transferred_at
+                    transfer.close()
             result["timings"] = {
                 "prepareSeconds": round(prepared_at - started, 3),
-                "transferAndCommitSeconds": round(transferred_at - prepared_at, 3),
-                "librarySeconds": round(time.perf_counter() - transferred_at, 3),
+                "transferAndCommitSeconds": round(time.perf_counter() - prepared_at - library_seconds, 3),
+                "librarySeconds": round(library_seconds, 3),
             }
             last_sync = {key: result[key] for key in (
                 "requestedMode", "effectiveMode", "fallbackReason", "downloadedRecords",
@@ -486,11 +516,50 @@ class Auday:
             result["lastSync"] = last_sync
             return result
 
-    def library(self, language=None):
+    def _library_progress(self, lease):
+        next_update = time.monotonic() + LIBRARY_PROGRESS_INTERVAL_SECONDS
+
+        def update(completed=None, total=None):
+            nonlocal next_update
+            if next_update is None:
+                return
+            started = time.monotonic()
+            if started < next_update:
+                return
+            # Best effort only. A single timeout or invalid reply disables the
+            # relay for this sync without interrupting local file publication.
+            next_update = None
+            try:
+                reply = self.request({
+                    "op": "status", "snapshot": lease["snapshot"], "lease": lease["lease"],
+                    "syncProgress": ({"phase": "publishing"} if completed is None
+                                     else {"completed": completed, "total": total}),
+                }, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+                return
+            if reply.get("snapshot") == lease["snapshot"]:
+                # Back off on slow links, keeping a margin for the phone's
+                # 20-second inactivity timer even after a slow reply.
+                now = time.monotonic()
+                interval = max(LIBRARY_PROGRESS_INTERVAL_SECONDS, 10 * (now - started))
+                next_update = now + min(LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS, interval)
+
+        def records(stage, completed=None, total=None, unit=None, force=False):
+            report(stage, completed, total, unit, force=force)
+            if (unit == "records" and type(completed) is int and type(total) is int
+                    and 0 < completed < total):
+                update(completed, total)
+
+        # Final validation and file publication share the same rate limiter,
+        # without inventing a denominator or printing per-file terminal output.
+        return records, update
+
+    def library(self, language=None, *, progress=None, publishing=None):
         from managed_library import maintain_library
         with self.operation_lock:
             return maintain_library(
-                self.root / "library.sqlite", self.root / "library", language=language, progress=report,
+                self.root / "library.sqlite", self.root / "library", language=language,
+                progress=progress or report, publishing=publishing,
             )
 
     @staticmethod
