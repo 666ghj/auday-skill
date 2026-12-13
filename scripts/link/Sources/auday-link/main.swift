@@ -71,6 +71,7 @@ do {
     case "generate":
         // Do not invoke from an AI chat: this command is for a user's terminal only.
         print(try CommunicationPassword.generate())
+    case "stream": AudioStream.run()
     case "request":
         var secrets: [String: String] = [:]
         try emit(answer(try object(readLine()), secrets: &secrets))
@@ -126,7 +127,7 @@ do {
             exit(0)
         }
         dispatchMain()
-    case nil, "--help", "help": print("auday-link discover [--peer-to-peer] | pair --profile NAME --service NAME | request (JSON stdin) | session (JSON lines on stdin)")
+    case nil, "--help", "help": print("auday-link discover [--peer-to-peer] | pair --profile NAME --service NAME | request (JSON stdin) | stream (audioStream JSON stdin, binary stdout) | session (JSON lines on stdin)")
     default: throw LinkError.message("unsupported_client_command")
     }
 } catch { try? emit(["ok": false, "error": String(describing: error)]); exit(1) }

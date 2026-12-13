@@ -24,6 +24,8 @@ from progress import muted, report
 from platform_utils import is_windows, lock_file, unlock_file, secure_directory
 from incremental_sync import body_hash, body_json, fetch_records
 import data_root
+import audio_stream
+from audio_plan import record_audio_rate
 
 HERE = Path(__file__).resolve().parent
 AUDIO_CHUNK_BYTES = 262144
@@ -68,6 +70,8 @@ class SnapshotPreparationFailed(ValueError):
 
 
 CONNECTION_HINTS = {
+    "audio_stream_interrupted": "Keep the access page open and repeat the same download to resume verified files.",
+    "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
     "phone_connection_timed_out": "The phone did not respond in time. Keep access open and check the current address and port.",
     "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
     "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
@@ -360,7 +364,7 @@ class Auday:
 
     @contextmanager
     def snapshot_access(self, snapshot, capabilities, *, prepare_if_needed=False,
-                        prepared_lease=None, text_sync=False):
+                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None):
         if self.snapshot_lease is not None:
             if self.snapshot_lease["snapshot"] != snapshot:
                 raise ValueError("snapshot_changed")
@@ -417,6 +421,11 @@ class Auday:
         finally:
             self.snapshot_lease = None
             outcome = ("textSaved" if saved else "textFailed") if feedback else None
+            if capabilities.get("audioFeedbackV1") is True:
+                if preview:
+                    outcome = "preview"
+                elif audio_feedback is not None:
+                    outcome = audio_feedback.get("outcome", "audioFailed")
             self.release_snapshot_lease(token, outcome)
 
     def release_snapshot_lease(self, token, outcome=None):
@@ -429,13 +438,13 @@ class Auday:
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
-    def sync(self, mode="incremental"):
+    def sync(self, mode="incremental", *, prepared=None, asset_rows=None):
         if mode not in ("incremental", "full"):
             raise ValueError("invalid_sync_mode")
         with self.operation_lock:
             started = time.perf_counter()
             report("Checking phone status", force=True)
-            status = self.prepared_status()
+            status = self.prepared_status() if prepared is None else prepared
             prepared_at = time.perf_counter()
             capabilities = status.get("capabilities", {})
             with self.snapshot_access(
@@ -443,7 +452,8 @@ class Auday:
                 capabilities if isinstance(capabilities, dict) else {},
                 prepared_lease=status.get("lease"), text_sync=True,
             ):
-                result = self._sync(status, mode)
+                result = (self._sync(status, mode) if asset_rows is None
+                          else self._sync(status, mode, asset_rows=asset_rows))
             transferred_at = time.perf_counter()
             try:
                 result["library"] = self.library()
@@ -483,8 +493,9 @@ class Auday:
                 self.root / "library.sqlite", self.root / "library", language=language, progress=report,
             )
 
-    def _sync(self, status, mode="incremental"):
-        snapshot = status["snapshot"]
+    @staticmethod
+    def validate_status(status):
+        snapshot = status.get("snapshot")
         if (
             not isinstance(status.get("sourceDeviceID"), str)
             or not status["sourceDeviceID"]
@@ -509,12 +520,85 @@ class Auday:
             raise ValueError("invalid_capabilities")
         if type(status.get("snapshotCurrent", False)) is not bool:
             raise ValueError("invalid_snapshot_freshness")
-        return self._sync_snapshot(status, mode)
 
-    def _sync_snapshot(self, status, mode="incremental"):
+    def _sync(self, status, mode="incremental", *, asset_rows=None):
+        self.validate_status(status)
+        return self._sync_snapshot(status, mode, asset_rows=asset_rows)
+
+    @staticmethod
+    def validate_assets(asset_rows, capabilities):
+        for row in asset_rows:
+            if row.get("preparation") == "on-demand":
+                if capabilities.get("onDemandAudio") is not True or not re.fullmatch(
+                    "[0-9a-f]{64}", str(row.get("contentRevision", ""))
+                ):
+                    raise ValueError("invalid_on_demand_asset")
+                continue
+            if (
+                type(row.get("size")) is not int
+                or row["size"] < 0
+                or not re.fullmatch("[0-9a-f]{64}", str(row.get("sha256", "")))
+            ):
+                raise ValueError("invalid_asset_metadata")
+
+    def fetch_assets(self, status, *, preview=False):
+        """Fetch metadata only, bound to the exact snapshot being offered."""
+        self.validate_status(status)
+        preview = preview and status.get("capabilities", {}).get("audioFeedbackV1") is True
+        total = status["assetCount"]
+        rows = []
+        if total:
+            report("Checking the audio catalogue", 0, total, "assets", force=True)
+        while len(rows) < total:
+            request = {"op": "assets", "offset": len(rows), "snapshot": status["snapshot"]}
+            if preview:
+                request["syncResult"] = "preview"
+            reply = self.request(request)
+            if reply.get("snapshot") != status["snapshot"] or reply.get("sourceDeviceID") != status["sourceDeviceID"]:
+                raise ValueError("snapshot_changed")
+            page = reply.get("assets")
+            if not isinstance(page, list) or not 0 < len(page) <= 100 or len(rows) + len(page) > total:
+                raise ValueError("invalid_page")
+            rows.extend(page)
+            report("Checking the audio catalogue", len(rows), total, "assets")
+            offset = reply.get("nextOffset")
+            if offset is None:
+                break
+            if type(offset) is not int or offset != len(rows) or offset >= total:
+                raise ValueError("invalid_cursor")
+        if len(rows) != total:
+            raise ValueError("incomplete_snapshot")
+        if (any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in rows)
+                or len({row["id"] for row in rows}) != len(rows)):
+            raise ValueError("duplicate_or_missing_id")
+        self.validate_assets(rows, status.get("capabilities", {}))
+        return rows
+
+    def _cached_assets(self):
+        result = {}
+        for identity, body in self.db.execute("SELECT id,body FROM assets"):
+            try:
+                asset = json.loads(body)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(asset, dict) and asset.get("id") == identity:
+                result[identity] = asset
+        return result
+
+    def _sync_snapshot(self, status, mode="incremental", *, asset_rows=None):
         snapshot = status["snapshot"]
         capabilities = status.get("capabilities", {})
         previous = self.metadata()
+        old_assets = self._cached_assets()
+        catalogue_intact = (len(old_assets) == status["assetCount"]
+                            and self.db.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == len(old_assets))
+        if asset_rows is not None:
+            # A correct row count alone cannot prove that the approved catalogue
+            # is the one the later audio batch will read from SQLite.
+            catalogue_intact = catalogue_intact and all(
+                row["id"] in old_assets and all(old_assets[row["id"]].get(k) == v for k, v in row.items())
+                for row in asset_rows
+            )
         incremental = capabilities.get("incrementalRecords") is True
         mode_result = {
             "requestedMode": mode,
@@ -531,7 +615,7 @@ class Auday:
             and previous.get("assetCount") == status["assetCount"]
             and previous.get("access") == status["access"]
             and self.cached_records_intact(status["recordCount"])
-            and self.db.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == status["assetCount"]
+            and catalogue_intact
         ):
             source_freshness = self.final_source_freshness(status)
             with self.db:
@@ -551,7 +635,10 @@ class Auday:
                 "deletedRecords": 0,
                 "audioDownloaded": False,
             }
-        record_rows, asset_rows, staged_records = [], [], []
+        catalogue_ready = asset_rows is not None
+        record_rows, staged_records = [], []
+        if not catalogue_ready:
+            asset_rows = []
         fingerprints = {}
         downloaded, reused = status["recordCount"], 0
         if incremental:
@@ -560,7 +647,7 @@ class Auday:
             ("list", "records", record_rows),
             ("assets", "assets", asset_rows),
         ]:
-            if op == "list" and incremental:
+            if (op == "list" and incremental) or (op == "assets" and catalogue_ready):
                 continue
             offset = 0
             total = status["recordCount" if op == "list" else "assetCount"]
@@ -614,19 +701,7 @@ class Auday:
                 "audioAssetID" in row or "audioAssetIDs" in row
             ):
                 raise ValueError("text_scope_contains_audio_reference")
-        for row in asset_rows:
-            if row.get("preparation") == "on-demand":
-                if capabilities.get("onDemandAudio") is not True or not re.fullmatch(
-                    "[0-9a-f]{64}", str(row.get("contentRevision", ""))
-                ):
-                    raise ValueError("invalid_on_demand_asset")
-                continue
-            if (
-                type(row.get("size")) is not int
-                or row["size"] < 0
-                or not re.fullmatch("[0-9a-f]{64}", str(row.get("sha256", "")))
-            ):
-                raise ValueError("invalid_asset_metadata")
+        self.validate_assets(asset_rows, capabilities)
         # Commit only after the full manifest/projection and all bodies verify.
         # Remove stale query rows, never downloaded files or user-created work.
         before_rows = {row[0]: row for row in self.db.execute("SELECT id,kind,text,date,body FROM records")}
@@ -646,10 +721,6 @@ class Auday:
             "assetCount": len(asset_rows),
             "capabilities": capabilities,
             **source_freshness,
-        }
-        old_assets = {
-            row[0]: json.loads(row[1])
-            for row in self.db.execute("SELECT id,body FROM assets")
         }
         asset_rows = [
             {**old_assets[row["id"]], **row}
@@ -681,7 +752,8 @@ class Auday:
                 [(identity, *fingerprint) for identity, fingerprint in fingerprints.items()],
             )
             asset_ids = {row["id"] for row in asset_rows}
-            self.db.executemany("DELETE FROM assets WHERE id=?", [(identity,) for identity in set(old_assets) - asset_ids])
+            existing_ids = {row[0] for row in self.db.execute("SELECT id FROM assets")}
+            self.db.executemany("DELETE FROM assets WHERE id=?", [(identity,) for identity in existing_ids - asset_ids])
             self.db.executemany(
                 "INSERT OR REPLACE INTO assets VALUES(?,?)",
                 [(r["id"], json.dumps(r, ensure_ascii=False)) for r in asset_rows if old_assets.get(r["id"]) != r],
@@ -965,6 +1037,11 @@ class Auday:
             if status.get("snapshot") != snapshot:
                 raise ValueError("snapshot_changed") from None
             reply = self.request(request, timeout=90)
+        result = self.accept_prepared_audio(asset, snapshot, reply)
+        report("Requested audio ready")
+        return result
+
+    def accept_prepared_audio(self, asset, snapshot, reply):
         ready = reply.get("asset")
         if (
             reply.get("snapshot") != snapshot
@@ -972,7 +1049,8 @@ class Auday:
             or ready.get("id") != asset["id"]
             or type(ready.get("size")) is not int
             or ready["size"] <= 0
-            or not re.fullmatch("[0-9a-f]{64}", str(ready.get("sha256", "")))
+            or not isinstance(ready.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", ready["sha256"])
             or ready.get("mime") not in ("audio/mp4", "audio/wav", "audio/x-wav", "audio/x-caf", "audio/aac")
             or not isinstance(ready.get("timeline"), list)
             or not ready["timeline"]
@@ -993,17 +1071,31 @@ class Auday:
                 raise ValueError("invalid_prepared_audio_timeline") from None
             if recorded.tzinfo is None:
                 raise ValueError("invalid_prepared_audio_timeline")
-        asset = {**asset, **ready}
+        # A prepared descriptor cannot alter the catalogue revision or identity.
+        asset = {**asset, **{key: ready[key] for key in ("size", "mime", "sha256", "duration", "timeline")
+                             if key in ready}}
         with self.db:
             self.db.execute("UPDATE assets SET body=? WHERE id=?", (json.dumps(asset), asset["id"]))
-        report("Requested audio ready")
         return asset
+
+    @staticmethod
+    def supports_stream(metadata):
+        caps = metadata.get("capabilities", {})
+        return (metadata.get("access") == "text-and-audio-read-only"
+                and all(caps.get(k) is True for k in ("audioStreamV1", "snapshotLeases", "onDemandAudio")))
 
     def audio(self, identity):
         with self.operation_lock:
-            return self._audio(identity)
+            if not self.supports_stream(self.metadata()) or self.transport:
+                return self._audio(identity)
+            result = self.audio_batch([identity], _single=True)
+            if result["stopped"]:
+                raise ValueError(result["stopped"])
+            if result["failed"]:
+                raise ValueError(result["failed"][0]["error"])
+            return result["assets"][0]
 
-    def audio_batch(self, identities=None):
+    def audio_batch(self, identities=None, *, _single=False, verified=None):
         """Fetch several assets in one operation; None means the whole catalogue.
 
         One lock, link session and snapshot lease serve every asset. Verified
@@ -1014,34 +1106,54 @@ class Auday:
         with self.operation_lock, ExitStack() as lease:
             started = time.perf_counter()
             # An empty text-only catalogue is a refused scope, not a finished batch.
-            self.audio_scope(self.metadata())
+            metadata = self.metadata()
+            self.audio_scope(metadata)
+            streaming = self.supports_stream(metadata) and self.transport is None
             listed = identities is not None
             if listed:
                 identities = list(dict.fromkeys(identities))
             else:
                 identities = [row[0] for row in self.db.execute("SELECT id FROM assets ORDER BY id")]
-            assets, failed, stopped, stopped_reason = [], [], None, None
-            downloaded = cached = transferred = 0
-            for index, identity in enumerate(identities):
-                report("Fetching audio assets", index, len(identities), "assets")
-                try:
-                    with muted():
-                        result = self._audio(identity, lease)
-                except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error,
-                        subprocess.SubprocessError) as error:
-                    message = str(error) if isinstance(error, ValueError) else type(error).__name__
-                    if message.split(":", 1)[0] not in ASSET_FAILURES:
-                        stopped = message
-                        stopped_reason = getattr(error, "preparation_error", None)
-                        break
-                    failed.append({"id": identity, "error": message})
-                    continue
-                if result["cacheHit"]:
-                    cached += 1
-                else:
-                    downloaded += 1
-                    transferred += result["transferredBytes"]
-                assets.append({"id": identity, "path": result["path"], "cacheHit": result["cacheHit"]})
+            saved, failed, feedback = {}, [], {}
+            stopped = stopped_reason = None
+            try:
+                if streaming and identities:
+                    try:
+                        audio_stream.download(self, metadata, identities, lease, feedback, saved, failed,
+                                              command=bridge_command, hash_file=sha, publish_json=atomic_json,
+                                              grouped=not listed, verified=verified)
+                    except audio_stream.StreamUnavailable:
+                        # The saved catalogue may predate a phone downgrade. Fall
+                        # back only on an explicit rejection before any stream body.
+                        streaming = False
+                        saved.clear()
+                        failed.clear()
+                if not streaming:
+                    for index, identity in enumerate(identities):
+                        report("Fetching audio assets", index, len(identities), "assets")
+                        try:
+                            with muted():
+                                saved[identity] = self._audio(identity, lease)
+                        except ValueError as error:
+                            if str(error).split(":", 1)[0] not in ASSET_FAILURES:
+                                raise
+                            failed.append({"id": identity, "error": str(error)})
+            except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                stopped = str(error) if isinstance(error, ValueError) else type(error).__name__
+                stopped_reason = getattr(error, "preparation_error", None)
+            cached = sum(item["cacheHit"] for item in saved.values())
+            downloaded = len(saved) - cached
+            transferred = sum(item.get("transferredBytes", 0) for item in saved.values())
+            if stopped or failed:
+                feedback["outcome"] = "audioPartial" if saved else "audioFailed"
+            else:
+                feedback["outcome"] = "audioSaved"
+            lease.close()
+            elapsed = time.perf_counter() - started
+            # Tiny transfers and cache-heavy checks measure setup or local disk speed.
+            if not stopped and not failed and transferred >= 8 * 1024 * 1024 and downloaded >= cached:
+                record_audio_rate(self, streaming=streaming, source_device_id=metadata.get("sourceDeviceID"),
+                                  downloaded_bytes=transferred, seconds=elapsed)
             finished = downloaded + cached + len(failed)
             report("Fetching audio assets", finished, len(identities), "assets", force=True)
             summary = {
@@ -1049,7 +1161,8 @@ class Auday:
                 "failed": failed, "stopped": stopped, "remaining": len(identities) - finished,
                 "complete": stopped is None and not failed,
                 "bytesDownloaded": transferred,
-                "seconds": round(time.perf_counter() - started, 3),
+                "seconds": round(elapsed, 3),
+                "transport": "cache" if cached == len(identities) else "stream-v1" if streaming else "chunks",
                 "directory": str(self.root / "audio"),
             }
             if stopped in CONNECTION_HINTS:
@@ -1059,7 +1172,10 @@ class Auday:
             if listed:
                 # A whole catalogue can be hundreds of paths; each saved file's
                 # adjacent .asset.json already identifies it.
-                summary["assets"] = assets
+                summary["assets"] = [
+                    saved[key] if _single else {"id": key, "path": saved[key]["path"], "cacheHit": saved[key]["cacheHit"]}
+                    for key in identities if key in saved
+                ]
             return summary
 
     @staticmethod
@@ -1314,6 +1430,9 @@ def main():
             pair.add_argument("--new-library", action="store_true",
                               help="Start a separate library here even though this profile exists under another data root")
     sync = commands.add_parser("sync")
+    sync.add_argument("--audio", choices=["all", "on-demand"],
+                      help="Confirm all missing recordings or defer audio. Otherwise ask before syncing.")
+    sync.add_argument("--expected-snapshot", help="Limit this choice to a previously previewed snapshot")
     sync.add_argument("--mode", choices=["incremental", "full"], default="incremental",
                       help="Reuse verified unchanged records by default; full downloads all text again")
     library = commands.add_parser("library", help="Maintain readable files from the saved library, without the phone")
@@ -1524,7 +1643,12 @@ def main():
                     atomic_json(app.root / "connection.json", config)
                     dump(paired)
         elif args.command == "sync":
-            dump(app.sync(mode=args.mode))
+            from sync_choices import sync_workflow
+            result = sync_workflow(app, mode=args.mode, audio=args.audio, expected_snapshot=args.expected_snapshot,
+                                   interactive=sys.stdin.isatty() and sys.stderr.isatty())
+            dump(result)
+            if result.get("complete") is False:
+                sys.exit(1)
         elif args.command == "library":
             dump(app.library(language=args.language))
         elif args.command == "status":
