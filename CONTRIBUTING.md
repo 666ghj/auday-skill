@@ -2,6 +2,14 @@
 
 Keep changes focused and preserve the read-only phone contract. Include relevant tests and describe the observable behavior, limitations, and validation performed.
 
+## Branches
+
+Use `develop` for day-to-day development and integration tests. Start contributions from `develop` and target it when opening pull requests. The development branch is public and may contain unreleased features. Keep personal data and credentials out of every branch.
+
+`main` is the release branch. After the corresponding Auday app update is available to users, maintainers can merge the tested changes from `develop` into `main` as a single release. Until then, test both upgrade orders and keep existing installs compatible.
+
+## Local checks
+
 Install repository hooks after cloning:
 
 ```sh
