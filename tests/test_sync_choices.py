@@ -228,6 +228,65 @@ class SyncChoiceTests(unittest.TestCase):
         self.assertFalse(result["audioDownloaded"])
         self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
 
+    def test_previously_cached_file_can_disappear_during_library_publication(self):
+        sync_workflow(self.app, audio="all")
+        item = self.app.audio("sample-audio")
+        target = Path(item["path"])
+        original = self.app.library
+        self.peer.calls.clear()
+
+        def publish(*args, **kwargs):
+            result = original(*args, **kwargs)
+            target.unlink()
+            return result
+
+        with patch.object(self.app, "library", side_effect=publish):
+            result = sync_workflow(self.app)
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["audio"]["complete"])
+        self.assertEqual(result["audio"]["remaining"], 1)
+        self.assertEqual(result["audio"]["cached"], 0)
+        self.assertEqual(result["audio"]["stopped"], "audio_cache_changed")
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio", "audioStream") for c in self.peer.calls))
+        self.assertEqual(self.app.read("sample-record")["record"]["text"], "a")
+        self.assertEqual(self.decision()["pending"], 1)
+
+    def test_all_cached_rechecks_a_replacement_without_double_hashing_unchanged_files(self):
+        sync_workflow(self.app, audio="all")
+        item = self.app.audio("sample-audio")
+        target = Path(item["path"])
+        other = target.with_suffix(".replacement")
+        other.write_bytes(b"!" * target.stat().st_size)
+        original = self.app.library
+        self.peer.calls.clear()
+
+        def publish(*args, **kwargs):
+            result = original(*args, **kwargs)
+            other.replace(target)
+            return result
+
+        with patch.object(self.app, "library", side_effect=publish):
+            changed = sync_workflow(self.app)
+        self.assertEqual(changed["audio"]["stopped"], "audio_cache_changed")
+        self.assertEqual(changed["audioPlan"]["pending"], 1)
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio", "audioStream") for c in self.peer.calls))
+        self.assertTrue(sync_workflow(self.app, audio="all")["complete"])
+        from hashlib import file_digest
+        with patch("audio_plan.hashlib.file_digest", wraps=file_digest) as digest:
+            self.assertTrue(sync_workflow(self.app)["complete"])
+        self.assertEqual(digest.call_count, 1)
+
+    def test_cache_recheck_error_keeps_the_committed_text_result(self):
+        sync_workflow(self.app, audio="all")
+        with patch("sync_choices.cache_intact", side_effect=OSError("private path")):
+            result = sync_workflow(self.app)
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["audio"]["complete"])
+        self.assertEqual(result["audio"]["stopped"], "OSError")
+        self.assertNotIn("private path", json.dumps(result))
+        self.assertEqual(result["libraryStatus"], "ready")
+        self.assertEqual(result["recordCount"], 1)
+
     def test_preview_does_not_send_new_fields_to_legacy_phones(self):
         for leases in (True, False):
             with self.subTest(leases=leases):

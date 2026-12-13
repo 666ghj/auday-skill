@@ -77,6 +77,8 @@ Compatible phones show authenticated activity and separate text and audio outcom
 
 ### Choose audio for this sync
 
+If every recording is cached, sync skips the audio question. If a previously verified recording disappears or changes during local file publication, the result reports `audio_cache_changed`. Keep the saved text and run `sync` again to preview the missing recordings before downloading them.
+
 The phone sets the read-only access scope. The desktop choice controls which authorized files to download during this update.
 
 - **All text** syncs without an audio question. The computer cannot use an audio flag to expand this scope.

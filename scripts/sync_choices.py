@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-from audio_plan import plan_audio
+from audio_plan import cache_intact, plan_audio
 from data_root import DecisionRequired
 from progress import report
 
@@ -70,14 +70,24 @@ def _sync_all(app, status, mode, assets, plan, verified):
         "bytesDownloaded": 0, "remaining": plan["pending"], "failed": [], "stopped": None,
         "complete": not plan["pending"], "seconds": 0, "transport": "cache",
     }
-    if plan["pending"]:
-        try:
+    try:
+        if plan["pending"]:
             metadata = app.metadata()
             if any(metadata.get(k) != status[k] for k in ("snapshot", "sourceDeviceID", "access")):
                 raise ValueError("snapshot_changed")
             summary = app.audio_batch(verified=verified)
-        except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-            summary["stopped"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+        elif not cache_intact(verified):
+            # No download was approved in the all-cached path. A user can still
+            # move files while we maintain the text library under the profile lock.
+            plan = plan_audio(app, assets, streaming=app.supports_stream(status),
+                              source_device_id=status["sourceDeviceID"], verified=verified)
+            if plan["pending"]:
+                summary.update(complete=False, cached=plan["cached"], remaining=plan["pending"],
+                               stopped="audio_cache_changed",
+                               hint="Local audio changed during sync. Run sync again to review missing recordings.")
+    except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+        summary["complete"] = False
+        summary["stopped"] = str(error) if isinstance(error, ValueError) else type(error).__name__
     result.update(audioMode="all", audioPlan=plan, audio=summary,
                   audioDownloaded=summary["downloaded"] > 0,
                   complete=summary["complete"] and result["libraryStatus"] == "ready")

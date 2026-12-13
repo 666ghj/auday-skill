@@ -109,6 +109,15 @@ def fingerprint(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def cache_intact(verified):
+    """Check the preflight copies again after publishing a potentially large library."""
+    try:
+        return all(not path.parent.is_symlink() and not path.is_symlink()
+                   and fingerprint(path) == original for path, original in verified.items())
+    except OSError:
+        return False
+
+
 def _matches(path, size, digest, verified=None):
     try:
         if path.is_symlink() or not path.is_file():
@@ -116,6 +125,10 @@ def _matches(path, size, digest, verified=None):
         initial = fingerprint(path)
         if initial[2] != size:
             return False
+        # Content-addressed paths include the expected digest. Reuse hashes only
+        # within the same lock and never across a prompt or separate sync.
+        if verified is not None and verified.get(path) == initial:
+            return True
         with path.open("rb") as data:
             if hashlib.file_digest(data, "sha256").hexdigest() != digest:
                 return False
