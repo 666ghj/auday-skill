@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from progress import muted, report
 from platform_utils import is_windows, lock_file, unlock_file, secure_directory
-from incremental_sync import body_hash, body_json, fetch_records
+from incremental_sync import body_hash, body_json, bulk_pages, fetch_records
 import data_root
 import audio_stream
 from audio_plan import record_audio_rate
@@ -75,14 +75,22 @@ class SnapshotPreparationFailed(ValueError):
 
 
 CONNECTION_HINTS = {
-    "audio_stream_interrupted": "Keep the access page open and repeat the same download to resume verified files.",
+    "audio_stream_interrupted": (
+        "Bring the Auday access page back to the foreground on iPhone. "
+        "Enable access only if it is off, then repeat the download to resume verified files."
+    ),
     "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
     "phone_connection_timed_out": (
-        "The connection request timed out. Keep access open and check the current address and port."
+        "The connection request timed out. Bring the Auday access page back to the foreground on iPhone. "
+        "iOS can pause an idle app even while access is on. If access is still on, leave it on and retry once. "
+        "If it is off, enable access and check the current address and port."
         + (" After a Skill update, also check for a macOS Keychain prompt for auday-link. "
            "A timeout alone does not require a new phone password." if sys.platform == "darwin" else "")
     ),
-    "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
+    "phone_unreachable": (
+        "Bring the Auday access page back to the foreground on iPhone. "
+        "Check Wi-Fi and the current address and port. Enable access only if it is off."
+    ),
     "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
     "local_network_permission_denied": "Allow Local Network access for the desktop app or helper, then try discovery again.",
     "local_network_discovery_failed": "Discovery failed. Check Local Network access, or use the address and port shown on the phone.",
@@ -344,6 +352,32 @@ class Auday:
             if payload.get("snapshot") != self.snapshot_lease["snapshot"]:
                 raise ValueError("snapshot_changed")
             payload = {**payload, "lease": self.snapshot_lease["lease"]}
+            if payload["op"] in ("list", "assets", "readRecords", "recordManifest", "recordChunk"):
+                try:
+                    return self._request_once(payload, timeout, destination)
+                except ValueError as error:
+                    if (str(error) not in ("connection_closed", "phone_unreachable")
+                            or destination is not None or not self.confirm_resume(payload["snapshot"])):
+                        raise
+                    report("Reconnected to the same snapshot. Retrying the interrupted page", force=True)
+        return self._request_once(payload, timeout, destination)
+
+    def confirm_resume(self, snapshot, *, audio=False):
+        """One short probe per lease. Never prepare or acquire a replacement snapshot here."""
+        active = self.snapshot_lease
+        if active is None or active["snapshot"] != snapshot or active.get("retried"):
+            return False
+        active["retried"] = True
+        try:
+            reply = self.request({"op": "status", "lease": active["lease"], "snapshot": snapshot}, timeout=4)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+            return False
+        return (reply.get("snapshot") == snapshot and reply.get("lease") == active["lease"]
+                and reply.get("schemaVersion") == 1 and reply.get("snapshotState") == "ready"
+                and reply.get("access") in ("text-only-read-only", "text-and-audio-read-only")
+                and (not audio or reply["access"] == "text-and-audio-read-only"))
+
+    def _request_once(self, payload, timeout, destination):
         if self.transport:
             result = self.transport(payload)
         else:
@@ -373,7 +407,7 @@ class Auday:
 
     @contextmanager
     def snapshot_access(self, snapshot, capabilities, *, prepare_if_needed=False,
-                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None):
+                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None, job=None):
         if self.snapshot_lease is not None:
             if self.snapshot_lease["snapshot"] != snapshot:
                 raise ValueError("snapshot_changed")
@@ -427,7 +461,7 @@ class Auday:
             if reply.get("snapshot") != snapshot:
                 raise ValueError("invalid_snapshot_lease")
             self.snapshot_lease = {
-                "snapshot": snapshot, "lease": token,
+                "snapshot": snapshot, "lease": token, "job": job,
                 "reportsProgress": (
                     isinstance(progress_capabilities, dict)
                     and progress_capabilities.get("snapshotLeases") is True
@@ -445,6 +479,11 @@ class Auday:
                     outcome = "preview"
                 elif audio_feedback is not None:
                     outcome = audio_feedback.get("outcome", "audioFailed")
+            if job is not None:
+                # One receipt for the approved work. Nested text and audio
+                # operations must never publish intermediate save outcomes.
+                outcome = job.get("result", "textFailed")
+                deferred = True
             self.release_snapshot_lease(
                 token, outcome, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS if deferred else None,
             )
@@ -462,7 +501,7 @@ class Auday:
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
-    def sync(self, mode="incremental", *, prepared=None, asset_rows=None):
+    def sync(self, mode="incremental", *, prepared=None, asset_rows=None, download=None):
         if mode not in ("incremental", "full"):
             raise ValueError("invalid_sync_mode")
         with self.operation_lock:
@@ -480,6 +519,9 @@ class Auday:
                 result = (self._sync(status, mode) if asset_rows is None
                           else self._sync(status, mode, asset_rows=asset_rows))
                 lease = self.snapshot_lease
+                if lease and lease.get("job") is not None:
+                    # Cancellation from here on can no longer undo SQLite.
+                    lease["job"]["result"] = "incomplete"
                 if lease and lease["reportsProgress"]:
                     progress, publishing = self._library_progress(lease)
                 else:
@@ -487,7 +529,7 @@ class Auday:
                     progress, publishing = report, None
                 transferred_at = time.perf_counter()
                 try:
-                    result["library"] = self.library(progress=progress, publishing=publishing)
+                    result["library"] = self.library(progress=progress, publishing=publishing, download=download)
                     result["libraryStatus"] = "ready"
                 except (OSError, ValueError, sqlite3.Error) as error:
                     report("Text sync saved; local file library needs an offline refresh", force=True)
@@ -503,6 +545,12 @@ class Auday:
                 "transferAndCommitSeconds": round(time.perf_counter() - prepared_at - library_seconds, 3),
                 "librarySeconds": round(library_seconds, 3),
             }
+            library = result.get("library", {})
+            if "overlapSeconds" in library:
+                result["timings"]["overlapSeconds"] = round(library.pop("overlapSeconds"), 3)
+                # Time spent waiting for the other operation after the last
+                # file was written belongs to audio alone.
+                result["timings"]["librarySeconds"] = round(max(0, library_seconds - library.pop("audioWait")), 3)
             last_sync = {key: result[key] for key in (
                 "requestedMode", "effectiveMode", "fallbackReason", "downloadedRecords",
                 "reusedRecords", "changedRecords", "deletedRecords", "libraryStatus", "timings",
@@ -523,7 +571,7 @@ class Auday:
     def _library_progress(self, lease):
         next_update = time.monotonic() + LIBRARY_PROGRESS_INTERVAL_SECONDS
 
-        def update(completed=None, total=None):
+        def update(hint):
             nonlocal next_update
             if next_update is None:
                 return
@@ -536,14 +584,12 @@ class Auday:
             try:
                 reply = self.request({
                     "op": "status", "snapshot": lease["snapshot"], "lease": lease["lease"],
-                    "syncProgress": ({"phase": "publishing"} if completed is None
-                                     else {"completed": completed, "total": total}),
+                    "syncProgress": hint,
                 }, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS)
             except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
                 return
             if reply.get("snapshot") == lease["snapshot"]:
-                # Back off on slow links, keeping a margin for the phone's
-                # 20-second inactivity timer even after a slow reply.
+                # Limit the time spent on status delivery on slow links.
                 now = time.monotonic()
                 interval = max(LIBRARY_PROGRESS_INTERVAL_SECONDS, 10 * (now - started))
                 next_update = now + min(LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS, interval)
@@ -552,18 +598,22 @@ class Auday:
             report(stage, completed, total, unit, force=force)
             if (unit == "records" and type(completed) is int and type(total) is int
                     and 0 < completed < total):
-                update(completed, total)
+                update({"completed": completed, "total": total})
 
-        # Final validation and file publication share the same rate limiter,
-        # without inventing a denominator or printing per-file terminal output.
-        return records, update
+        def publishing(completed=None, total=None):
+            hint = {"phase": "publishing"}
+            if lease.get("job") is not None and completed is not None and 0 < completed < total:
+                hint.update(completed=completed, total=total)
+            update(hint)
 
-    def library(self, language=None, *, progress=None, publishing=None):
+        return records, publishing
+
+    def library(self, language=None, *, progress=None, publishing=None, download=None):
         from managed_library import maintain_library
         with self.operation_lock:
             return maintain_library(
                 self.root / "library.sqlite", self.root / "library", language=language,
-                progress=progress or report, publishing=publishing,
+                progress=progress or report, publishing=publishing, download=download,
             )
 
     @staticmethod
@@ -619,6 +669,7 @@ class Auday:
         self.validate_status(status)
         preview = preview and status.get("capabilities", {}).get("audioFeedbackV1") is True
         total = status["assetCount"]
+        bulk = bulk_pages(self, status)
         rows = []
         if total:
             report("Checking the audio catalogue", 0, total, "assets", force=True)
@@ -626,11 +677,13 @@ class Auday:
             request = {"op": "assets", "offset": len(rows), "snapshot": status["snapshot"]}
             if preview:
                 request["syncResult"] = "preview"
+            if bulk:
+                request["bulk"] = True
             reply = self.request(request)
             if reply.get("snapshot") != status["snapshot"] or reply.get("sourceDeviceID") != status["sourceDeviceID"]:
                 raise ValueError("snapshot_changed")
             page = reply.get("assets")
-            if not isinstance(page, list) or not 0 < len(page) <= 100 or len(rows) + len(page) > total:
+            if not isinstance(page, list) or not 0 < len(page) <= (400 if bulk else 100) or len(rows) + len(page) > total:
                 raise ValueError("invalid_page")
             rows.extend(page)
             report("Checking the audio catalogue", len(rows), total, "assets")
@@ -727,14 +780,17 @@ class Auday:
             stage = "Receiving text records" if op == "list" else "Receiving audio catalog"
             report(stage, 0, total, "records" if op == "list" else "assets")
             while True:
-                reply = self.request({
+                request = {
                     "op": op, "offset": offset, "snapshot": snapshot,
                     "allowRecordChunks": capabilities.get("chunkedRecords") is True,
-                })
+                }
+                if op == "assets" and bulk_pages(self, status):
+                    request["bulk"] = True
+                reply = self.request(request)
                 if reply["snapshot"] != snapshot:
                     raise ValueError("snapshot_changed")
                 rows = reply[field]
-                if not isinstance(rows, list) or len(rows) > 100:
+                if not isinstance(rows, list) or len(rows) > (400 if request.get("bulk") else 100):
                     raise ValueError("invalid_page")
                 if op == "list":
                     rows = [self.complete_record(row, snapshot, capabilities, staged_records) for row in rows]
@@ -921,7 +977,7 @@ class Auday:
                 if now >= deadline:
                     raise ValueError("snapshot_preparation_timed_out")
                 if now >= next_notice:
-                    report("Still preparing text snapshot on phone; keep the connection page open", force=True)
+                    report("Still preparing text snapshot on phone. Follow its background sync notice or keep the page visible", force=True)
                     next_notice = now + SNAPSHOT_PREPARATION_NOTICE_SECONDS
                 time.sleep(interval)
                 # Quick snapshots stay responsive; a build lasting minutes is
@@ -1238,6 +1294,8 @@ class Auday:
                 "transport": "cache" if cached == len(identities) else "stream-v1" if streaming else "chunks",
                 "directory": str(self.root / "audio"),
             }
+            if feedback.get("streamRetries"):
+                summary["streamRetries"] = feedback["streamRetries"]
             if stopped in CONNECTION_HINTS:
                 summary["hint"] = CONNECTION_HINTS[stopped]
             if stopped_reason:

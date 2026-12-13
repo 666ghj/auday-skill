@@ -86,6 +86,32 @@ Release alone never implies success. The file library, audio, and semantic
 index have separate results on the computer. A missing report does not
 invalidate the desktop copy.
 
+### One receipt per confirmed job
+
+With `syncTaskV1`, `snapshotLeases`, `syncFeedback` and `syncProgressV1`, the desktop
+holds one snapshot lease for the work the user selected. A preview has its own
+lease and never represents a completed job. Database commit, file preparation
+and an audio batch trailer alone cannot confirm the job. The desktop releases
+the job lease once, after all selected work has settled.
+
+| Final `syncResult` | Meaning |
+| --- | --- |
+| `textComplete` | Text-only access, database and readable library ready |
+| `catalogueSaved` | On-demand choice, database, readable library and catalogue ready |
+| `allSaved` | Database and readable library ready, all requested audio verified or reused |
+| `textFailed` | Text failed before database commit |
+| `filesFailed` | Database committed but file publication failed |
+| `audioPartial`, `audioFailed` | Text and file library ready, some or all requested audio failed |
+| `incomplete` | Text committed but the complete selection could not be confirmed |
+
+After staging the file plan and closing its database read transaction, the desktop
+may overlap file-only publication with audio transfer. The owner keeps the profile
+and file locks, handles all network traffic and waits for both operations. After a
+crash the existing durable plan still supports offline recovery. A job result ends
+its progress display. A separate access window on the phone closes after ten
+minutes of background inactivity. Accepted requests and active stream writes
+renew that interval. This is an idle limit, not a guarantee of background execution.
+
 ### Optional phase progress
 
 When the phone advertises both `syncProgressV1` and `snapshotLeases`, a
@@ -108,7 +134,7 @@ requests for text or audio batches. While building a large file library
 it may send occasional status updates over the same authenticated link.
 While validating and publishing the staged files the client may send
 `"syncProgress":{"phase":"publishing"}` on the same leased `status` request.
-This shows activity without asserting a percentage or save result.
+With `syncTaskV1` the same hint can include `completed` and `total` for file operations. Without counts it shows activity only. Neither form confirms a save.
 This client waits at least 1.5 seconds between updates, backs off on slow
 connections and stops reporting after an error. Offline file maintenance
 does not contact the phone. The final `syncResult` is independent of
@@ -128,6 +154,23 @@ The client validates every chunk's identity, offset, length and hash, then the c
 The desktop JSON parser has a separate 128 MiB per-record resource bound. Malformed, inconsistent, or larger descriptors stop synchronization without replacing the last complete cache. This is not a claim of unlimited archive size. Existing eager companions remain compatible with Skill 0.3.0; on-demand companions advertise `minimumSkillVersion: "0.3.0"`.
 
 The separation of metadata and content follows the same engineering pattern as [LocalSend's preparation/transfer phases](https://github.com/localsend/protocol/blob/main/README.md#4-file-transfer-http-aka-upload-api). Snapshot-bound byte ranges follow the consistency principle of [HTTP Range and If-Range](https://www.rfc-editor.org/rfc/rfc9110.html#section-14). The Auday wire format remains its existing authenticated TLS JSON protocol; these references are design precedents, not claims of HTTP or LocalSend wire compatibility.
+
+### Negotiated page sizes and recovery
+
+When the phone advertises both `bulkPagesV1` and `snapshotLeases`, a client with the
+matching snapshot and lease can request `bulk: true` on `recordManifest` (up to
+2,000 descriptors), `readRecords` (up to 400 unique IDs) or `assets` (up to 400
+entries). The byte budget, integrity checks and chunk fallback still apply.
+Pages may contain fewer entries. Follow `nextOffset` until it is null.
+Without this opt-in the original limits below apply. `list` is unchanged.
+
+If a leased page or audio stream is interrupted, the desktop can make one
+short status probe per lease. It retries only after authentication with the
+same snapshot and lease and an appropriate access scope. A stream resumes
+at the first unfinished item, validating the full file against its SHA-256.
+Authentication failures, invalid frames and missing terminal confirmations
+do not trigger automatic retries. A successful audio retry is reported as
+`streamRetries: 1` in the audio summary.
 
 ### Incremental record transfer
 
@@ -261,7 +304,7 @@ Do not include API keys, OS credential-store items, internal configuration, or u
 ## Current limits
 
 - The desktop setup baseline is macOS 13+ (13.3+ for the pinned semantic runtime) and Windows 10/11 x64. Windows ARM64 and Linux are not part of this baseline.
-- Physical Apple peer-to-peer Wi-Fi, background transfer, energy use, and router compatibility need device tests.
-- The reference app workflow is foreground-bound; a network request cannot generally wake a suspended iPhone app.
+- Physical Apple peer-to-peer Wi-Fi, device energy use and router compatibility require separate testing.
+- The connection page must be open for initial authentication. An authenticated transfer can continue while the app is backgrounded if iOS grants runtime. The phone restricts background sockets to previously authenticated peers and still requires TLS for each request. Closing access, cancellation, system expiry or a network change can interrupt the operation. On wake the phone checks the idle deadline before accepting more reads. A network request cannot generally wake a suspended iPhone app.
 - The cache is user-private but is not an independently encrypted database. Use OS account and storage protections.
 - Shared-secret lifecycle, device management, production signing/notarization, and large-archive scaling need further work before broad distribution.

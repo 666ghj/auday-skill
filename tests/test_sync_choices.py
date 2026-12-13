@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +48,129 @@ class SyncChoiceTests(unittest.TestCase):
         self.assertIsNone(self.app.snapshot_lease)
         self.assertEqual(self.app.operation_lock.depth, 0)
         return result
+
+    def use_task_peer(self):
+        def peer(request):
+            result = self.reply(request)
+            result.get("capabilities", {}).update(syncTaskV1=True, syncProgressV1=True)
+            return result
+        self.app.transport = peer
+
+    def test_task_lease_is_released_only_after_the_confirmed_work(self):
+        self.use_task_peer()
+        decision = self.decision()
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "preview")
+        self.peer.calls.clear()
+        result = sync_workflow(self.app, audio="all", expected_snapshot=decision["snapshot"])
+        self.assertTrue(result["complete"])
+        events = [c for c in self.peer.calls if c["op"] == "releaseSnapshot"]
+        self.assertEqual([c["syncResult"] for c in events], ["preview", "allSaved"])
+        transfer = [c["lease"] for c in self.peer.calls if c["op"] in ("list", "prepareAudio", "audio")]
+        self.assertGreaterEqual(len(transfer), 3)
+        self.assertEqual(set(transfer), {events[-1]["lease"]})
+        self.assertEqual(self.peer.calls[-1], events[-1])
+        self.assertFalse(self.peer.leases)
+        self.peer.calls.clear()
+        self.assertTrue(sync_workflow(self.app)["complete"])
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "allSaved")
+
+    def test_text_only_has_a_final_receipt_and_cannot_fetch_audio(self):
+        self.use_task_peer()
+        respond = self.app.transport
+        def text_only(request):
+            if request["op"] == "assets":
+                return {"ok": True, "snapshot": self.peer.snapshot, "sourceDeviceID": "synthetic-phone",
+                        "assets": [], "nextOffset": None}
+            result = respond(request)
+            if request["op"] in ("status", "prepareSnapshot"):
+                result.update(access="text-only-read-only", assetCount=0)
+            return result
+        self.app.transport = text_only
+        result = sync_workflow(self.app, audio="all")
+        self.assertTrue(result["complete"])
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "textComplete")
+        self.assertFalse(any(c["op"] in ("audio", "audioStream", "prepareAudio") for c in self.peer.calls))
+
+    def test_one_failed_audio_item_or_absent_last_frame_cannot_complete_a_job(self):
+        self.use_task_peer()
+        with patch.object(self.app, "audio_batch", return_value={
+                "complete": False, "downloaded": 1, "cached": 0,
+                "stopped": "invalid_audio_stream_end", "failed": [], "remaining": 0}):
+            result = sync_workflow(self.app, audio="all")
+        self.assertFalse(result["complete"])
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "audioPartial")
+        self.assertFalse(self.peer.leases)
+
+    def test_background_write_failure_preserves_verified_audio_and_can_recover_offline(self):
+        import managed_library
+        self.use_task_peer()
+        apply = managed_library._apply_pending
+        def fail(root, *args):
+            if (root / ".pending" / "plan.json").exists():
+                raise OSError("synthetic failure")
+            return apply(root, *args)
+        with patch.object(managed_library, "_apply_pending", side_effect=fail):
+            result = sync_workflow(self.app, audio="all")
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "filesFailed")
+        self.assertEqual(result["audio"]["downloaded"], 1)
+        self.assertFalse(result["complete"])
+        with patch.object(self.app, "request", side_effect=AssertionError("offline")):
+            self.assertTrue(self.app.library()["recoveredInterruptedUpdate"])
+        self.assertTrue(self.app.audio("sample-audio")["cacheHit"])
+
+    def test_on_demand_has_its_own_complete_receipt_without_any_audio(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="on-demand")
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "catalogueSaved")
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+
+    def test_failed_file_library_does_not_claim_the_whole_job_finished(self):
+        self.use_task_peer()
+        with patch.object(self.app, "library", side_effect=OSError("synthetic")):
+            result = sync_workflow(self.app, audio="all")
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["audio"]["complete"])
+        self.assertEqual(result["libraryStatus"], "failed")
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "filesFailed")
+        self.assertNotIn("textSaved", [c.get("syncResult") for c in self.peer.calls])
+        self.assertFalse(self.peer.leases)
+
+    def test_file_publication_can_overlap_audio_but_neither_can_finish_the_job_alone(self):
+        import managed_library
+        self.use_task_peer()
+        applying, downloading = threading.Event(), threading.Event()
+        apply = managed_library._apply_pending
+        download = self.app.audio_batch
+        def files(root, *args):
+            if (root / ".pending" / "plan.json").is_file():
+                applying.set()
+                self.assertTrue(downloading.wait(3))
+                self.assertNotIn("allSaved", [c.get("syncResult") for c in self.peer.calls])
+            return apply(root, *args)
+        def audio(**kwargs):
+            downloading.set()
+            self.assertTrue(applying.wait(3))
+            self.assertNotIn("allSaved", [c.get("syncResult") for c in self.peer.calls])
+            return download(**kwargs)
+        with patch.object(managed_library, "_apply_pending", side_effect=files), \
+                patch.object(self.app, "audio_batch", side_effect=audio):
+            result = sync_workflow(self.app, audio="all")
+        self.assertTrue(result["complete"])
+        self.assertIn("overlapSeconds", result["timings"])
+        self.assertTrue((self.app.root / "library/manifest.json").is_file())
+        self.assertFalse((self.app.root / "library/.pending").exists())
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "allSaved")
+
+    def test_cancelled_audio_does_not_announce_complete_or_repeat_the_download(self):
+        self.use_task_peer()
+        with patch.object(self.app, "audio_batch", side_effect=KeyboardInterrupt) as audio:
+            with self.assertRaises(KeyboardInterrupt):
+                sync_workflow(self.app, audio="all")
+            self.assertEqual(audio.call_count, 1)
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "incomplete")
+        self.assertFalse(self.peer.leases)
+        self.assertEqual(self.app.metadata()["recordCount"], 1)
 
     def test_preview_reads_only_catalogue_then_uses_approved_snapshot(self):
         decision = self.decision()

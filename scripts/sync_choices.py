@@ -1,5 +1,6 @@
 """A desktop audio decision is specific to one verified, read-only phone snapshot."""
 
+from contextlib import nullcontext
 import re
 import sqlite3
 import subprocess
@@ -62,32 +63,74 @@ def _preview(app, status, verified):
                               source_device_id=status["sourceDeviceID"], verified=verified)
 
 
-def _sync_all(app, status, mode, assets, plan, verified):
-    result = app.sync(mode=mode, prepared=status, asset_rows=assets)
-    # SQLite has committed. Preserve its result even if the subsequent download fails.
+def _job_result(result, selection):
+    if result["libraryStatus"] != "ready":
+        return "filesFailed" if result.get("audio", {}).get("complete", True) else "incomplete"
+    if selection != "all":
+        return "catalogueSaved" if selection == "on-demand" else "textComplete"
+    audio = result["audio"]
+    if (result["complete"] and audio["complete"] and not audio["failed"] and not audio["stopped"]
+            and not audio["remaining"] and audio["downloaded"] + audio["cached"] == result["assetCount"]):
+        return "allSaved"
+    return "audioPartial" if audio["downloaded"] or audio["cached"] else "audioFailed"
+
+
+def _confirmed(app, status, mode, selection, assets=None, plan=None, verified=None):
+    capabilities = status.get("capabilities", {})
+    negotiated = isinstance(capabilities, dict) and all(
+        capabilities.get(key) is True for key in ("snapshotLeases", "syncFeedback", "syncProgressV1", "syncTaskV1")
+    )
+    job = {}
+    access = (app.snapshot_access(status.get("snapshot"), capabilities, prepared_lease=status.get("lease"),
+                                  job=job) if negotiated else nullcontext())
+    with access:
+        if selection == "all":
+            result = _sync_all(app, status, mode, assets, plan, verified, parallel=negotiated)
+        else:
+            result = app.sync(mode=mode, prepared=status)
+            if selection == "on-demand":
+                result["audioMode"] = "on-demand"
+            if negotiated:
+                result["complete"] = result["libraryStatus"] == "ready"
+        if negotiated:
+            job["result"] = _job_result(result, selection)
+        return result
+
+
+def _sync_all(app, status, mode, assets, plan, verified, *, parallel):
     summary = {
         "requested": plan["total"], "downloaded": 0, "cached": plan["cached"],
         "bytesDownloaded": 0, "remaining": plan["pending"], "failed": [], "stopped": None,
         "complete": not plan["pending"], "seconds": 0, "transport": "cache",
     }
-    try:
-        if plan["pending"]:
-            metadata = app.metadata()
-            if any(metadata.get(k) != status[k] for k in ("snapshot", "sourceDeviceID", "access")):
-                raise ValueError("snapshot_changed")
-            summary = app.audio_batch(verified=verified)
-        elif not cache_intact(verified):
-            # No download was approved in the all-cached path. A user can still
-            # move files while we maintain the text library under the profile lock.
-            plan = plan_audio(app, assets, streaming=app.supports_stream(status),
-                              source_device_id=status["sourceDeviceID"], verified=verified)
+    ran = False
+
+    def download():
+        nonlocal ran, summary, plan
+        ran = True
+        try:
             if plan["pending"]:
-                summary.update(complete=False, cached=plan["cached"], remaining=plan["pending"],
-                               stopped="audio_cache_changed",
-                               hint="Local audio changed during sync. Run sync again to review missing recordings.")
-    except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-        summary["complete"] = False
-        summary["stopped"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+                metadata = app.metadata()
+                if any(metadata.get(k) != status[k] for k in ("snapshot", "sourceDeviceID", "access")):
+                    raise ValueError("snapshot_changed")
+                summary = app.audio_batch(verified=verified)
+            elif not cache_intact(verified):
+                # The user never approved a new download in the cache-only path.
+                plan = plan_audio(app, assets, streaming=app.supports_stream(status),
+                                  source_device_id=status["sourceDeviceID"], verified=verified)
+                if plan["pending"]:
+                    summary.update(complete=False, cached=plan["cached"], remaining=plan["pending"],
+                                   stopped="audio_cache_changed",
+                                   hint="Local audio changed during sync. Run sync again to review missing recordings.")
+        except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            summary["complete"] = False
+            summary["stopped"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+
+    result = app.sync(mode=mode, prepared=status, asset_rows=assets,
+                      download=download if parallel and plan["pending"] else None)
+    # Unchanged files, a failed publication or a legacy peer can bypass overlap.
+    if not ran:
+        download()
     result.update(audioMode="all", audioPlan=plan, audio=summary,
                   audioDownloaded=summary["downloaded"] > 0,
                   complete=summary["complete"] and result["libraryStatus"] == "ready")
@@ -114,9 +157,8 @@ def sync_workflow(app, *, mode="incremental", audio=None, expected_snapshot=None
                   else app.prepared_status())
         if audio == "on-demand" or status.get("access") != "text-and-audio-read-only":
             elapsed = time.perf_counter() - started
-            result = app.sync(mode=mode, prepared=status)
-            if status["access"] == "text-and-audio-read-only":
-                result["audioMode"] = "on-demand"
+            selection = "on-demand" if status.get("access") == "text-and-audio-read-only" else "text"
+            result = _confirmed(app, status, mode, selection)
             result["preflightSeconds"] = round(elapsed, 3)
             return result
 
@@ -125,7 +167,7 @@ def sync_workflow(app, *, mode="incremental", audio=None, expected_snapshot=None
         assets, plan = _preview(app, status, verified)
         elapsed = time.perf_counter() - started
         if not plan["pending"] or (audio == "all" and plan["diskSpaceSufficient"] is not False):
-            result = _sync_all(app, status, mode, assets, plan, verified)
+            result = _confirmed(app, status, mode, "all", assets, plan, verified)
             result["preflightSeconds"] = round(elapsed, 3)
             return result
 

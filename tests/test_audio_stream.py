@@ -136,6 +136,60 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.releases[-1], "audioSaved")
         self.assertEqual(final.read_bytes(), self.phone.bodies["b"])
 
+    def allow_resume_probe(self, **changes):
+        control = self.control
+        self.probes = []
+
+        def respond(request):
+            result = control(request)
+            if request["op"] == "status" and "lease" in request:
+                self.probes.append(request)
+                result.update(lease=request["lease"], snapshotState="ready")
+                result.update(changes)
+            return result
+        self.control = respond
+
+    def test_interrupted_stream_reuses_verified_files_and_resumes_the_first_missing_byte(self):
+        self.progress_capability = True
+        self.app.sync()
+        self.releases.clear()
+        self.allow_resume_probe()
+        self.done = lambda end: b"" if len(self.sent) == 1 else frame(end)
+        self.data = lambda key, data: data[:500] if key == "b" and len(self.sent) == 1 else data
+        result = self.app.audio_batch()
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(result["bytesDownloaded"], 17001)
+        self.assertEqual(result["streamRetries"], 1)
+        self.assertEqual(len(self.probes), 1)
+        self.assertEqual(self.releases, ["audioSaved"])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.sent[1], [{"id": "b", "offset": 500, "sha256": self.stored("b")["sha256"]}])
+        self.assertEqual(self.progress[1], {"completed": 1, "total": 2})
+        self.assertEqual(audio_paths(self.app.root, self.stored("b"))[0].read_bytes(), self.phone.bodies["b"])
+
+    def test_only_one_retry_is_allowed_when_the_link_keeps_dropping(self):
+        self.allow_resume_probe()
+        self.done = lambda end: b""
+        self.data = lambda _, data: data[:200]
+        result = self.app.audio_batch(["a"])
+        self.assertFalse(result["complete"])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.probes), 1)
+        self.assertEqual(self.releases, ["audioFailed"])
+        self.assertEqual(audio_paths(self.app.root, self.stored("a"))[1].stat().st_size, 400)
+
+    def test_changed_lease_or_access_does_not_authorize_a_stream_retry(self):
+        self.done = lambda end: b""
+        self.data = lambda _, data: data[:50]
+        for change in ({"access": "text-only-read-only"}, {"lease": "changed"},
+                       {"sourceDeviceID": "other"}, {"snapshot": "a" * 64}, {"snapshotState": "idle"}):
+            with self.subTest(change=change):
+                self.allow_resume_probe(**change)
+                self.sent.clear()
+                self.assertFalse(self.app.audio_batch(["b"])["complete"])
+                self.assertEqual(len(self.sent), 1)
+                self.control = type(self).control.__get__(self)
+
     def test_bad_hash_is_isolated_and_can_be_retried(self):
         self.data = lambda key, data: data if key == "b" else b"X" * len(data)
         result = self.app.audio_batch()

@@ -41,15 +41,26 @@ def check_reply(reply, status):
         raise ValueError("unsupported_protocol_or_access_scope")
 
 
+def bulk_pages(app, status):
+    """Both endpoints must support larger pages on the same leased snapshot."""
+    caps = status.get("capabilities", {})
+    return (caps.get("bulkPagesV1") is True and caps.get("snapshotLeases") is True
+            and app.snapshot_lease is not None and app.snapshot_lease.get("snapshot") == status["snapshot"])
+
+
 def read_manifest(app, status):
     result, seen, offset = [], set(), 0
+    bulk = bulk_pages(app, status)
     total = status["recordCount"]
     report("Checking record manifest", 0, total, "records", force=True)
     while True:
-        reply = app.request({"op": "recordManifest", "snapshot": status["snapshot"], "offset": offset})
+        request = {"op": "recordManifest", "snapshot": status["snapshot"], "offset": offset}
+        if bulk:
+            request["bulk"] = True
+        reply = app.request(request)
         check_reply(reply, status)
         rows = reply.get("records")
-        if not isinstance(rows, list) or len(rows) > 1000:
+        if not isinstance(rows, list) or len(rows) > (2000 if bulk else 1000):
             raise ValueError("invalid_record_manifest_page")
         for row in rows:
             descriptor(row)
@@ -75,15 +86,15 @@ def reject_constant(_):
     raise ValueError("invalid_record_json")
 
 
-def record_batches(pending):
+def record_batches(pending, *, limit=100):
     # The phone budgets about 1 MiB per batch reply. Leave envelope/escaping
     # headroom and account for Base64, so ordinary records do not spill into
-    # dozens of separate chunk connections merely because there are 100 IDs.
+    # separate chunk connections when a batch contains many IDs.
     batch, size = [], 0
     for item in pending:
         estimate = len(json.dumps(item, ensure_ascii=True).encode("utf-8")) + 16
         estimate += 4 * ((item["recordTransfer"]["size"] + 2) // 3)
-        if batch and (len(batch) == 100 or size + estimate > 900 * 1024):
+        if batch and (len(batch) == limit or size + estimate > 900 * 1024):
             yield batch
             batch, size = [], 0
         batch.append(item)
@@ -130,9 +141,12 @@ def fetch_records(app, status, mode, staged_records):
     reused = len(rows)
     report("Receiving changed text records", 0, len(pending), "records", force=True)
     completed = 0
-    for batch in record_batches(pending):
+    bulk = bulk_pages(app, status)
+    for batch in record_batches(pending, limit=400 if bulk else 100):
         expected = {item["id"]: item["recordTransfer"] for item in batch}
         request = {"op": "readRecords", "snapshot": status["snapshot"], "ids": list(expected)}
+        if bulk:
+            request["bulk"] = True
         if app.snapshot_lease and app.snapshot_lease["reportsProgress"]:
             request["syncProgress"] = {"completed": completed, "total": len(pending)}
         reply = app.request(request)
