@@ -75,14 +75,22 @@ class SnapshotPreparationFailed(ValueError):
 
 
 CONNECTION_HINTS = {
-    "audio_stream_interrupted": "Check that phone access is enabled, then repeat the download to resume verified files.",
+    "audio_stream_interrupted": (
+        "Bring the Auday access page back to the foreground on iPhone. "
+        "Enable access only if it is off, then repeat the download to resume verified files."
+    ),
     "snapshot_changed": "The approved phone snapshot is no longer available. Start a new sync to review the current selection.",
     "phone_connection_timed_out": (
-        "The connection request timed out. Keep access open and check the current address and port."
+        "The connection request timed out. Bring the Auday access page back to the foreground on iPhone. "
+        "iOS can pause an idle app even while access is on. If access is still on, leave it on and retry once. "
+        "If it is off, enable access and check the current address and port."
         + (" After a Skill update, also check for a macOS Keychain prompt for auday-link. "
            "A timeout alone does not require a new phone password." if sys.platform == "darwin" else "")
     ),
-    "phone_unreachable": "Check Wi-Fi, the access page, and the current address and port. Reopening can change the port.",
+    "phone_unreachable": (
+        "Bring the Auday access page back to the foreground on iPhone. "
+        "Check Wi-Fi and the current address and port. Enable access only if it is off."
+    ),
     "phone_authentication_failed": "The secure handshake failed. Check the selected phone and password. Pair again if the password changed.",
     "local_network_permission_denied": "Allow Local Network access for the desktop app or helper, then try discovery again.",
     "local_network_discovery_failed": "Discovery failed. Check Local Network access, or use the address and port shown on the phone.",

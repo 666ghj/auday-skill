@@ -231,6 +231,14 @@ class SnapshotConsistencyTests(unittest.TestCase):
         auth = auday.error_payload(ValueError("phone_authentication_failed"))
         self.assertNotEqual(auth["hint"], timeout["hint"])
         self.assertIn("port", timeout["hint"])
+        self.assertIn("foreground", timeout["hint"])
+        self.assertIn("leave it on", timeout["hint"])
+        self.assertIn("retry once", timeout["hint"])
+        for code in ("phone_unreachable", "audio_stream_interrupted"):
+            hint = auday.error_payload(ValueError(code))["hint"]
+            self.assertIn("foreground", hint)
+            self.assertIn("only if it is off", hint)
+            self.assertNotIn("pair again", hint.lower())
         # A rebuilt Mac helper may be waiting for local approval before TLS.
         self.assertEqual("Keychain" in timeout["hint"], sys.platform == "darwin")
         self.assertNotIn("Keychain", auth["hint"])
