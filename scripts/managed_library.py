@@ -14,6 +14,7 @@ import sqlite3
 import string
 import unicodedata
 import tempfile
+import time
 import uuid
 
 from library_export import literal_block, record_day
@@ -309,13 +310,20 @@ def _apply_pending(root, publishing=None):
     transaction = plan["transaction"]
     committed = _load_manifest(root) == manifest
 
+    completed = 0
+    changes = len(plan["writes"]) + len(plan["removes"])
+    # Count validation, application, final hash checks and staged-file cleanup.
+    total = changes + (0 if committed else changes + len(manifest["files"])) + len(plan["writes"])
+
     def tracked(items):
+        nonlocal completed
         # A callback can report ongoing work before each file. It receives no
         # paths or contents, and never splits a preserve-and-replace operation.
         for item in items:
             if publishing:
-                publishing()
+                publishing(completed, total)
             yield item
+            completed += 1
 
     # Validate every staged byte before changing the first live file. Once the
     # commit marker is published, cleanup itself may safely resume without them.
@@ -366,7 +374,41 @@ def _apply_pending(root, publishing=None):
     return True
 
 
-def maintain_library(database, destination, language=None, progress=None, *, publishing=None):
+def _publish_with_audio(root, publishing, download):
+    """Only the durable file plan runs off-thread. The owner retains both
+    locks, SQLite, the lease and all network I/O until both operations end."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Lock
+
+    latest = (None, None)
+    lock = Lock()
+
+    def observe(done, total):
+        nonlocal latest
+        with lock:
+            latest = (done, total)
+
+    def publish():
+        _apply_pending(root, observe)
+        return time.perf_counter()
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="auday-files") as worker:
+        publication = worker.submit(publish)
+        start = time.perf_counter()
+        download()
+        audio_end = time.perf_counter()
+        while not publication.done():
+            wait([publication], timeout=1)
+            if publishing and not publication.done():
+                with lock:
+                    counts = latest
+                publishing(*counts)
+        files_end = publication.result()
+    return {"overlapSeconds": max(0, min(audio_end, files_end) - start),
+            "audioWait": max(0, audio_end - max(start, files_end))}
+
+
+def maintain_library(database, destination, language=None, progress=None, *, publishing=None, download=None):
     """Refresh a durable file view offline; return separate file-library status.
 
     Call this after the SQLite sync commits, or alone to migrate an existing
@@ -394,10 +436,10 @@ def maintain_library(database, destination, language=None, progress=None, *, pub
             # that incomplete plan and rebuild from the current SQLite copy.
             _retire_pending(root)
             recovered = True
-        return _maintain_locked(database, root, language, progress, recovered, publishing)
+        return _maintain_locked(database, root, language, progress, recovered, publishing, download)
 
 
-def _maintain_locked(database, root, language, progress, recovered, publishing):
+def _maintain_locked(database, root, language, progress, recovered, publishing, download):
     previous = _load_manifest(root)
     language = language or (previous.get("language", "en") if previous else "en")
     old_files = previous["files"] if previous else {}
@@ -478,6 +520,7 @@ def _maintain_locked(database, root, language, progress, recovered, publishing):
             "recordCount": total, "structuredPayloadIncluded": True, "audioFilesIncluded": False,
             "records": records, "files": files, "groups": groups, "groupCount": len(groups),
         }
+        parallel = {}
         if not writes and not removes and previous == manifest:
             pending.rmdir()
         else:
@@ -486,7 +529,13 @@ def _maintain_locked(database, root, language, progress, recovered, publishing):
             plan = {"schemaVersion": SCHEMA_VERSION, "transaction": transaction,
                     "manifest": manifest, "writes": writes, "removes": removes}
             _atomic_bytes(_path(root, ".pending/plan.json"), _json(plan))
-            _apply_pending(root, publishing)
+            if download is None:
+                _apply_pending(root, publishing)
+            else:
+                # The frozen plan contains everything required for publication.
+                # End the read transaction before audio updates the assets table.
+                connection.rollback()
+                parallel = _publish_with_audio(root, publishing, download)
         # User space is deliberately not included in the managed manifest.
         notes = _path(root, "notes")
         if not notes.exists():
@@ -500,7 +549,7 @@ def _maintain_locked(database, root, language, progress, recovered, publishing):
             "groupCount": len(groups), "updatedGroups": updated_groups,
             "deletedRecords": len(old_ids - {entry["id"] for entry in records}),
             "archivedFiles": len(removes) + archived_revisions, "preservedEdits": conflicts,
-            "recoveredInterruptedUpdate": recovered,
+            "recoveredInterruptedUpdate": recovered, **parallel,
             "snapshot": metadata["snapshot"], "syncedAt": metadata.get("syncedAt"),
         }
     finally:

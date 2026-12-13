@@ -399,7 +399,7 @@ class Auday:
 
     @contextmanager
     def snapshot_access(self, snapshot, capabilities, *, prepare_if_needed=False,
-                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None):
+                        prepared_lease=None, text_sync=False, preview=False, audio_feedback=None, job=None):
         if self.snapshot_lease is not None:
             if self.snapshot_lease["snapshot"] != snapshot:
                 raise ValueError("snapshot_changed")
@@ -453,7 +453,7 @@ class Auday:
             if reply.get("snapshot") != snapshot:
                 raise ValueError("invalid_snapshot_lease")
             self.snapshot_lease = {
-                "snapshot": snapshot, "lease": token,
+                "snapshot": snapshot, "lease": token, "job": job,
                 "reportsProgress": (
                     isinstance(progress_capabilities, dict)
                     and progress_capabilities.get("snapshotLeases") is True
@@ -471,6 +471,11 @@ class Auday:
                     outcome = "preview"
                 elif audio_feedback is not None:
                     outcome = audio_feedback.get("outcome", "audioFailed")
+            if job is not None:
+                # One receipt for the approved work. Nested text and audio
+                # operations must never publish intermediate save outcomes.
+                outcome = job.get("result", "textFailed")
+                deferred = True
             self.release_snapshot_lease(
                 token, outcome, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS if deferred else None,
             )
@@ -488,7 +493,7 @@ class Auday:
         except (ValueError, OSError, subprocess.TimeoutExpired):
             report("Snapshot access finished; the phone will expire its temporary lease")
 
-    def sync(self, mode="incremental", *, prepared=None, asset_rows=None):
+    def sync(self, mode="incremental", *, prepared=None, asset_rows=None, download=None):
         if mode not in ("incremental", "full"):
             raise ValueError("invalid_sync_mode")
         with self.operation_lock:
@@ -506,6 +511,9 @@ class Auday:
                 result = (self._sync(status, mode) if asset_rows is None
                           else self._sync(status, mode, asset_rows=asset_rows))
                 lease = self.snapshot_lease
+                if lease and lease.get("job") is not None:
+                    # Cancellation from here on can no longer undo SQLite.
+                    lease["job"]["result"] = "incomplete"
                 if lease and lease["reportsProgress"]:
                     progress, publishing = self._library_progress(lease)
                 else:
@@ -513,7 +521,7 @@ class Auday:
                     progress, publishing = report, None
                 transferred_at = time.perf_counter()
                 try:
-                    result["library"] = self.library(progress=progress, publishing=publishing)
+                    result["library"] = self.library(progress=progress, publishing=publishing, download=download)
                     result["libraryStatus"] = "ready"
                 except (OSError, ValueError, sqlite3.Error) as error:
                     report("Text sync saved; local file library needs an offline refresh", force=True)
@@ -529,6 +537,12 @@ class Auday:
                 "transferAndCommitSeconds": round(time.perf_counter() - prepared_at - library_seconds, 3),
                 "librarySeconds": round(library_seconds, 3),
             }
+            library = result.get("library", {})
+            if "overlapSeconds" in library:
+                result["timings"]["overlapSeconds"] = round(library.pop("overlapSeconds"), 3)
+                # Time spent waiting for the other operation after the last
+                # file was written belongs to audio alone.
+                result["timings"]["librarySeconds"] = round(max(0, library_seconds - library.pop("audioWait")), 3)
             last_sync = {key: result[key] for key in (
                 "requestedMode", "effectiveMode", "fallbackReason", "downloadedRecords",
                 "reusedRecords", "changedRecords", "deletedRecords", "libraryStatus", "timings",
@@ -549,7 +563,7 @@ class Auday:
     def _library_progress(self, lease):
         next_update = time.monotonic() + LIBRARY_PROGRESS_INTERVAL_SECONDS
 
-        def update(completed=None, total=None):
+        def update(hint):
             nonlocal next_update
             if next_update is None:
                 return
@@ -562,14 +576,12 @@ class Auday:
             try:
                 reply = self.request({
                     "op": "status", "snapshot": lease["snapshot"], "lease": lease["lease"],
-                    "syncProgress": ({"phase": "publishing"} if completed is None
-                                     else {"completed": completed, "total": total}),
+                    "syncProgress": hint,
                 }, timeout=LIBRARY_PROGRESS_TIMEOUT_SECONDS)
             except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
                 return
             if reply.get("snapshot") == lease["snapshot"]:
-                # Back off on slow links, keeping a margin for the phone's
-                # 20-second inactivity timer even after a slow reply.
+                # Limit the time spent on status delivery on slow links.
                 now = time.monotonic()
                 interval = max(LIBRARY_PROGRESS_INTERVAL_SECONDS, 10 * (now - started))
                 next_update = now + min(LIBRARY_PROGRESS_MAX_INTERVAL_SECONDS, interval)
@@ -578,18 +590,22 @@ class Auday:
             report(stage, completed, total, unit, force=force)
             if (unit == "records" and type(completed) is int and type(total) is int
                     and 0 < completed < total):
-                update(completed, total)
+                update({"completed": completed, "total": total})
 
-        # Final validation and file publication share the same rate limiter,
-        # without inventing a denominator or printing per-file terminal output.
-        return records, update
+        def publishing(completed=None, total=None):
+            hint = {"phase": "publishing"}
+            if lease.get("job") is not None and completed is not None and 0 < completed < total:
+                hint.update(completed=completed, total=total)
+            update(hint)
 
-    def library(self, language=None, *, progress=None, publishing=None):
+        return records, publishing
+
+    def library(self, language=None, *, progress=None, publishing=None, download=None):
         from managed_library import maintain_library
         with self.operation_lock:
             return maintain_library(
                 self.root / "library.sqlite", self.root / "library", language=language,
-                progress=progress or report, publishing=publishing,
+                progress=progress or report, publishing=publishing, download=download,
             )
 
     @staticmethod
