@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import multiprocessing
 from pathlib import Path
 import subprocess
@@ -167,6 +168,112 @@ class SnapshotConsistencyTests(unittest.TestCase):
     def tearDown(self):
         self.app.close()
         self.temp.cleanup()
+
+    def test_sync_feedback_is_optional_and_only_confirms_committed_text(self):
+        self.app.sync()
+        self.assertNotIn("syncResult", self.peer.calls[-1])
+
+        def supported(request):
+            reply = self.peer(request)
+            if "capabilities" in reply:
+                reply["capabilities"]["syncFeedback"] = True
+            return reply
+
+        self.app.transport = supported
+        with patch.object(self.app, "library", side_effect=OSError("offline publication failed")):
+            self.assertEqual(self.app.sync()["libraryStatus"], "failed")
+        self.assertEqual(self.peer.calls[-1]["op"], "releaseSnapshot")
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "textSaved")
+        self.peer.snapshot = "b" * 64
+        with patch.object(self.app, "_sync", side_effect=ValueError("synthetic")):
+            with self.assertRaisesRegex(ValueError, "synthetic"):
+                self.app.sync()
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "textFailed")
+        self.assertFalse(self.peer.leases)
+        self.assertEqual(self.app.metadata()["snapshot"], "a" * 64)
+
+    def test_reconnect_checks_identity_before_replacing_the_saved_destination(self):
+        self.app.sync()
+        saved = self.app.root / "connection.json"
+        saved.write_text('{"service":"old"}', encoding="utf-8")
+        before = saved.read_bytes()
+        target = {"host": "192.0.2.3", "port": 50123, "peerToPeer": False}
+        self.app.transport = lambda _: {**self.peer({"op": "status"}), "sourceDeviceID": "other"}
+        with self.assertRaisesRegex(ValueError, "source_device_changed"):
+            self.app.reconnect(target)
+        self.assertEqual(saved.read_bytes(), before)
+        self.app.transport = lambda _: {"ok": False, "error": "phone_connection_timed_out"}
+        with self.assertRaisesRegex(ValueError, "phone_connection_timed_out"):
+            self.app.reconnect(target)
+        self.assertEqual(saved.read_bytes(), before)
+        self.app.transport = self.peer
+        self.assertTrue(self.app.reconnect(target)["ok"])
+        self.assertEqual(json.loads(saved.read_bytes()), target)
+        self.assertEqual(self.app.metadata()["snapshot"], "a" * 64)
+
+    def test_reconnect_needs_a_previous_phone_identity(self):
+        saved = self.app.root / "connection.json"
+        saved.write_text('{"service":"old"}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "reconnect_requires_synced_phone"):
+            self.app.reconnect({"service": "new"})
+        self.assertFalse(self.peer.calls)
+
+    def test_timeouts_and_authentication_give_different_recovery_steps(self):
+        with patch.object(self.app, "config", return_value={}), patch.object(self.app, "link") as link:
+            self.app.transport = None
+            link.request.side_effect = subprocess.TimeoutExpired(["private-arguments"], 5)
+            with self.assertRaisesRegex(ValueError, "phone_connection_timed_out") as raised:
+                self.app.request({"op": "status"})
+            link.close.assert_called_once_with(0)
+            timeout = auday.error_payload(raised.exception)
+        self.assertEqual(timeout["error"], "phone_connection_timed_out")
+        self.assertNotIn("private-arguments", str(timeout))
+        auth = auday.error_payload(ValueError("phone_authentication_failed"))
+        self.assertNotEqual(auth["hint"], timeout["hint"])
+        self.assertIn("port", timeout["hint"])
+        self.assertIn("foreground", timeout["hint"])
+        self.assertIn("leave it on", timeout["hint"])
+        self.assertIn("retry once", timeout["hint"])
+        for code in ("phone_unreachable", "audio_stream_interrupted"):
+            hint = auday.error_payload(ValueError(code))["hint"]
+            self.assertIn("foreground", hint)
+            self.assertIn("only if it is off", hint)
+            self.assertNotIn("pair again", hint.lower())
+        # A rebuilt Mac helper may be waiting for local approval before TLS.
+        self.assertEqual("Keychain" in timeout["hint"], sys.platform == "darwin")
+        self.assertNotIn("Keychain", auth["hint"])
+        self.assertIn("password", auth["hint"])
+
+    def test_dropped_page_rechecks_the_lease_once_and_does_not_rebuild(self):
+        original = self.app.transport
+        attempts = []
+        def drop_once(request):
+            if request["op"] == "list":
+                attempts.append(request)
+                if len(attempts) == 1:
+                    return {"ok": False, "error": "connection_closed"}
+            return original(request)
+
+        self.app.transport = drop_once
+        self.assertEqual(self.app.sync()["recordCount"], 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(sum(c["op"] == "prepareSnapshot" for c in self.peer.calls), 1)
+        self.assertFalse(self.peer.leases)
+
+    def test_authentication_failure_never_repeats_a_page(self):
+        original = self.app.transport
+        attempts = []
+        def refuse(request):
+            if request["op"] == "list":
+                attempts.append(request)
+                return {"ok": False, "error": "phone_authentication_failed"}
+            return original(request)
+        self.app.transport = refuse
+        with self.assertRaisesRegex(ValueError, "phone_authentication_failed"):
+            self.app.sync()
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.app.metadata())
 
     def test_new_arrivals_wait_for_the_next_explicit_sync(self):
         self.peer.before_list = lambda: setattr(self.peer, "snapshot", "b" * 64)

@@ -32,7 +32,50 @@ def generated_password():
     return "".join(secrets.choice(link.ALPHABET) for _ in range(16))
 
 
+def stream_command(value, command=None):
+    helper = command or [sys.executable, str(ROOT / "scripts/windows_link.py")]
+    return subprocess.run(
+        [*helper, "stream"],
+        input=json.dumps(value).encode() + b"\n", capture_output=True, timeout=15,
+    )
+
+
+def stream_request(peer):
+    return {"host": "127.0.0.1", "port": peer.port, "password": peer.password,
+            "request": {"op": "audioStream", "snapshot": "a" * 64, "lease": str(uuid.uuid4()),
+                        "items": [{"id": "synthetic", "offset": 0}]}}
+
+
 class WindowsLinkBoundaries(unittest.TestCase):
+    def test_stream_rejects_non_audio_request_before_credential_lookup(self):
+        for request in (None, [], {"op": "status"}, {"op": "audio"}):
+            with self.subTest(request=request):
+                result = stream_command({"request": request})
+                self.assertEqual(result.returncode, 1)
+                size, = struct.unpack(">I", result.stdout[:4])
+                self.assertEqual(size, len(result.stdout) - 4)
+                self.assertEqual(json.loads(result.stdout[4:]), {"ok": False, "error": "invalid_request"})
+
+    def test_stream_does_not_append_an_error_after_partial_output(self):
+        password = generated_password()
+
+        class ShortPipe(io.BytesIO):
+            def write(self, block):
+                return super().write(block[:2])
+
+        def interrupted(*args, stream_write, **kwargs):
+            stream_write(b"\x00\xff\r\n")
+            raise RuntimeError(password)
+
+        value = {"profile": "synthetic", "request": {"op": "audioStream"}}
+        with mock.patch.object(link, "read_secret", return_value=password) as read, \
+                mock.patch.object(link, "request", side_effect=interrupted), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(value))):
+            output = ShortPipe()
+            self.assertEqual(link.stream(output), 1)
+            self.assertEqual(output.getvalue(), b"\x00\xff\r\n")
+            read.assert_called_once_with("synthetic")
+
     def test_password_normalization_and_weak_rejection(self):
         self.assertEqual(link.communication_key("23456789ABCDEFGH"),
                          link.communication_key("2345-6789 abcd-efgh"))
@@ -109,7 +152,7 @@ class WindowsLinkBoundaries(unittest.TestCase):
     def test_dns_resolution_has_deadline(self):
         with mock.patch.object(socket, "getaddrinfo", side_effect=lambda *a, **kw: time.sleep(0.4)):
             started = time.monotonic()
-            with self.assertRaisesRegex(link.LinkError, "awaiting_phone"):
+            with self.assertRaisesRegex(link.LinkError, "phone_connection_timed_out"):
                 link.endpoint_candidates({"host": "fixture.invalid", "port": 1234}, started + 0.05)
             self.assertLess(time.monotonic() - started, 0.3)
 
@@ -128,11 +171,101 @@ class WindowsLinkBoundaries(unittest.TestCase):
                 credentials._target(profile)
 
 
+class StreamContract:
+    command = None
+
+    def test_audio_stream_forwards_binary_verbatim_across_tls_records(self):
+        body = bytes(range(256)) * 8193
+        header = json.dumps({"ok": True, "size": len(body)}).encode()
+        trailer = b'{"ok":true,"complete":true}'
+        frames = (struct.pack(">I", len(header)) + header + body
+                  + struct.pack(">I", len(trailer)) + trailer)
+        with PythonPeer(generated_password(), raw_response=frames) as peer:
+            value = stream_request(peer)
+            result = stream_command(value, self.command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, frames)
+            self.assertEqual(peer.requests, [value["request"]])
+            self.assertEqual(peer.negotiated, [("TLSv1.2", link.CIPHER)])
+
+    def test_stream_never_forwards_audio_before_authentication(self):
+        with PythonPeer(generated_password(), raw_response=b"private-fixture") as peer:
+            value = stream_request(peer)
+            value["password"] = generated_password()
+            result = stream_command(value, self.command)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(peer.requests)
+            self.assertNotIn(value["password"].encode(), result.stdout + result.stderr)
+            self.assertNotIn(peer.raw_response, result.stdout + result.stderr)
+            self.assertFalse(json.loads(result.stdout[4:])["ok"])
+
+    def test_stream_failure_before_output_is_one_frame_and_never_retries(self):
+        for delay, error in ((0, "connection_closed"), (1, "phone_connection_timed_out")):
+            with self.subTest(error=error), PythonPeer(generated_password(), raw_response=b"", delay=delay) as peer:
+                value = stream_request(peer)
+                value["timeout"] = 0.25 if delay else 3
+                result = stream_command(value, self.command)
+                self.assertEqual(result.returncode, 1)
+                size, = struct.unpack(">I", result.stdout[:4])
+                self.assertEqual(size, len(result.stdout) - 4)
+                self.assertEqual(json.loads(result.stdout[4:]), {"ok": False, "error": error})
+                self.assertNotIn(peer.password.encode(), result.stderr)
+                self.assertEqual(peer.requests, [value["request"]])
+
+    def test_progress_keeps_stream_alive_and_a_late_timeout_never_corrupts_output(self):
+        # The total duration exceeds the idle timeout. Only the final stall
+        # should terminate the process. The bridge must never reissue the request.
+        frames = [b"abc", b"\x00\x01", b"\xff\r\n", b"last", b"part"]
+        with PythonPeer(generated_password(), raw_response=b"paced") as peer:
+            value = stream_request(peer)
+            value["timeout"] = 0.7
+            sendall = ssl.SSLSocket.sendall
+
+            def paced(endpoint, data):
+                for block in frames:
+                    sendall(endpoint, block)
+                    peer.stop.wait(0.2)
+                peer.stop.wait(2)
+
+            with mock.patch.object(ssl.SSLSocket, "sendall", paced):
+                result = stream_command(value, self.command)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"".join(frames))
+            self.assertEqual(peer.requests, [value["request"]])
+
+
+@unittest.skipUnless(HAS_PSK and sys.platform == "darwin" and shutil.which("swift"),
+                     "Requires the macOS bridge and Python 3.13 TLS-PSK test peer")
+class MacAudioStreamTests(StreamContract, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from auday import bridge
+        cls.command = [str(bridge())]
+
+    def test_unrelated_operation_is_rejected_before_keychain_or_transport(self):
+        result = stream_command({"request": {"op": "status"}}, self.command)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(struct.unpack(">I", result.stdout[:4])[0], len(result.stdout) - 4)
+        self.assertEqual(json.loads(result.stdout[4:]), {"ok": False, "error": "invalid_request"})
+
+
 @unittest.skipUnless(HAS_PSK, "Python 3.13+ with TLS-PSK required")
-class WindowsPSKTests(unittest.TestCase):
+class WindowsPSKTests(StreamContract, unittest.TestCase):
     def call(self, peer, password=None, payload=None, timeout=2):
         return link.request({"host": "127.0.0.1", "port": peer.port},
                             password or peer.password, payload or {"op": "status"}, timeout)
+
+    def test_stream_drops_broken_pipe_without_retrying(self):
+        with PythonPeer(generated_password(), raw_response=b"payload") as peer:
+            value = stream_request(peer)
+            with mock.patch.object(link, "endpoint_candidates",
+                                   return_value=[(socket.AF_INET, ("127.0.0.1", peer.port))] * 2), \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps(value))):
+                output = mock.Mock()
+                output.write.side_effect = BrokenPipeError()
+                self.assertEqual(link.stream(output), 1)
+                self.assertEqual(output.write.call_count, 1)
+                self.assertEqual(peer.requests, [value["request"]])
 
     def test_real_tls_psk_and_identity(self):
         with PythonPeer(generated_password()) as peer:
@@ -153,7 +286,7 @@ class WindowsPSKTests(unittest.TestCase):
 
     def test_wrong_password_releases_no_request(self):
         with PythonPeer(generated_password()) as peer:
-            with self.assertRaisesRegex(link.LinkError, "authentication_or_connection_failed"):
+            with self.assertRaisesRegex(link.LinkError, "phone_authentication_failed|authentication_or_connection_failed"):
                 self.call(peer, generated_password())
             self.assertEqual(peer.requests, [])
 
@@ -194,10 +327,32 @@ class WindowsPSKTests(unittest.TestCase):
     def test_read_timeout_does_not_resend(self):
         with PythonPeer(generated_password(), delay=1) as peer:
             started = time.monotonic()
-            with self.assertRaises(link.LinkError):
+            with self.assertRaisesRegex(link.LinkError, "phone_connection_timed_out"):
                 self.call(peer, timeout=0.15)
             self.assertLess(time.monotonic() - started, 0.7)
             self.assertEqual(len(peer.requests), 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS native handshake")
+    def test_mac_peer_distinguishes_failed_handshake_from_timeout(self):
+        from auday import bridge
+        with PythonPeer(generated_password()) as peer:
+            request = {"host": "127.0.0.1", "port": peer.port, "password": generated_password(),
+                       "request": {"op": "status"}, "timeout": 3}
+            result = subprocess.run([str(bridge()), "request"], input=json.dumps(request) + "\n",
+                                    capture_output=True, text=True, timeout=8)
+            self.assertEqual(json.loads(result.stdout)["error"], "phone_authentication_failed")
+            self.assertFalse(peer.requests)
+
+    def test_unreachable_address_and_failed_tls_are_distinct(self):
+        target = {"host": "127.0.0.1", "port": 1}
+        with mock.patch.object(socket, "socket") as tcp:
+            tcp.return_value.connect.side_effect = ConnectionRefusedError()
+            with self.assertRaisesRegex(link.LinkError, "phone_unreachable"):
+                link.request(target, generated_password(), {"op": "status"})
+            tcp.return_value.connect.side_effect = None
+            with mock.patch.object(ssl.SSLContext, "wrap_socket", side_effect=ssl.SSLError("synthetic")):
+                with self.assertRaisesRegex(link.LinkError, "phone_authentication_failed"):
+                    link.request(target, generated_password(), {"op": "status"})
 
     def test_failed_first_address_falls_back(self):
         with PythonPeer(generated_password()) as peer:

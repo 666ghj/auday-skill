@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,31 @@ from verify_public import inspect_blob
 
 
 class InstallTests(unittest.TestCase):
+    def test_one_entrypoint_with_a_complete_offline_role_menu(self):
+        with tempfile.TemporaryDirectory(prefix="auday-roles-") as folder:
+            destination = Path(folder) / "agent skills" / "auday"
+            install(destination)
+            entry = destination / "SKILL.md"
+            self.assertEqual(list(destination.rglob("SKILL.md")), [entry])
+            menu = destination / "references/roles/README.md"
+            self.assertIn("](references/roles/README.md)", entry.read_text(encoding="utf-8"))
+            choices = re.findall(
+                r"(\d+)\. \[([^\]]+)\]\(skills/([a-z0-9-]+)/ROLE\.md\)",
+                menu.read_text(encoding="utf-8"),
+            )
+            self.assertCountEqual([int(number) for number, _, _ in choices], range(1, 13))
+            links = [(title, role_id) for _, title, role_id in choices]
+            catalog = json.loads((menu.parent / "catalog.json").read_bytes())
+            self.assertEqual(catalog["version"], 1)
+            self.assertCountEqual(links, [(s["title"], s["id"]) for s in catalog["skills"]])
+            for role in catalog["skills"]:
+                with self.subTest(role=role["id"]):
+                    path = menu.parent / "skills" / role["id"] / "ROLE.md"
+                    source = ROOT / path.relative_to(destination)
+                    self.assertEqual(path.read_bytes(), source.read_bytes())
+                    body = path.read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
+                    self.assertEqual(body, role["instructions"])
+
     def test_clean_install_is_self_contained(self):
         with tempfile.TemporaryDirectory(prefix="auday-install-test-") as folder:
             destination = Path(folder) / "agent skills" / "auday"

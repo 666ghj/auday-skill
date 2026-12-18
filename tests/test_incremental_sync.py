@@ -119,7 +119,7 @@ class IncrementalPeer:
                 self.before_data(request)
             if operation in ("recordManifest", "list"):
                 start = request["offset"]
-                page_size = 1000 if operation == "recordManifest" else 100
+                page_size = (2000 if request.get("bulk") else 1000) if operation == "recordManifest" else 100
                 page = generation["rows"][start:start + page_size]
                 if operation == "recordManifest":
                     if not self.incremental:
@@ -135,7 +135,7 @@ class IncrementalPeer:
                 identities = request["ids"]
                 if not self.incremental:
                     raise AssertionError("incremental operation sent to legacy companion")
-                if not 1 <= len(identities) <= 100 or len(set(identities)) != len(identities):
+                if not 1 <= len(identities) <= (400 if request.get("bulk") else 100) or len(set(identities)) != len(identities):
                     raise AssertionError("invalid synthetic batch request")
                 values = []
                 for identity in identities:
@@ -216,6 +216,54 @@ class IncrementalSyncTests(unittest.TestCase):
         self.peer.publish([record("stable"), record("edited", "Updated 合成正文"), record("added")])
         self.peer.reset_observations()
         return previous
+
+    def test_body_progress_counts_only_changed_records_in_verified_batches(self):
+        self.app.sync()
+        self.peer.reset_observations()
+        self.peer.mutate = lambda _, reply: reply.get("capabilities", {}).update(syncProgressV1=True)
+        self.peer.publish(self.rows + [record(f"new-{n:03d}") for n in range(205)])
+        self.peer.descriptor_only.add("new-003")
+        self.assertEqual(self.app.sync()["reusedRecords"], 3)
+        self.assertEqual([call.get("syncProgress") for call in self.peer.calls if call["op"] == "readRecords"],
+                         [{"completed": count, "total": 205} for count in (0, 100, 200)])
+        self.assertFalse(any("syncProgress" in call for call in self.peer.calls
+                             if call["op"] not in ("readRecords", "status")))
+        self.assertTrue(self.peer.chunk_offsets)
+
+    def test_body_progress_requires_boolean_opt_in(self):
+        for value in (False, None, 1, "true"):
+            with self.subTest(value=value):
+                self.peer.reset_observations()
+                self.peer.mutate = lambda _, reply: reply.get("capabilities", {}).update(syncProgressV1=value)
+                self.app.sync(mode="full")
+                self.assertTrue(self.peer.body_ids)
+                self.assertFalse(any("syncProgress" in call for call in self.peer.calls))
+
+    def test_token_alone_cannot_enable_progress_without_negotiated_leases(self):
+        def change_capabilities(request, reply):
+            if request["op"] == "prepareSnapshot":
+                reply["capabilities"].update(syncProgressV1=True, snapshotLeases=1)
+
+        self.peer.mutate = change_capabilities
+        self.app.sync()
+        self.assertTrue(self.peer.body_ids)
+        self.assertFalse(any("syncProgress" in call for call in self.peer.calls))
+        self.assertFalse(self.peer.leases)
+
+    def test_invalid_body_stops_before_next_batch_and_reports_failure(self):
+        def damage(request, reply):
+            reply.get("capabilities", {}).update(syncProgressV1=True, syncFeedback=True)
+            if request["op"] == "readRecords":
+                reply["records"][-1]["data"] = ""
+
+        self.peer.publish([record(str(i)) for i in range(101)])
+        self.peer.mutate = damage
+        with self.assertRaisesRegex(ValueError, "record_hash_mismatch"):
+            self.app.sync()
+        self.assertEqual([call["syncProgress"] for call in self.peer.calls if "syncProgress" in call],
+                         [{"completed": 0, "total": 101}])
+        self.assertEqual(self.peer.calls[-1]["syncResult"], "textFailed")
+        self.assertFalse(self.peer.leases)
 
     def test_initial_sync_and_only_new_or_changed_bodies_on_next_update(self):
         first = self.app.sync()
@@ -387,6 +435,28 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertEqual(result["deletedRecords"], 3)
         self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM records").fetchone()[0], 0)
         self.assertEqual(audio.read_bytes(), b"independent verified synthetic audio")
+
+    def test_bulk_transfer_is_explicit_and_counts_only_changed_records(self):
+        self.peer.publish([record(f"id/{n:04d}", "真实的合成文本 /") for n in range(2007)])
+        self.peer.mutate = lambda _, r: r.get("capabilities", {}).update(bulkPagesV1=True, syncProgressV1=True)
+        result = self.app.sync()
+        pages = [r for r in self.peer.calls if r["op"] == "recordManifest"]
+        reads = [r for r in self.peer.calls if r["op"] == "readRecords"]
+        self.assertEqual([r["offset"] for r in pages], [0, 2000])
+        self.assertTrue(all(r.get("bulk") is True and r.get("lease") for r in pages + reads))
+        self.assertEqual([len(r["ids"]) for r in reads], [400] * 5 + [7])
+        self.assertEqual([r["syncProgress"]["completed"] for r in reads], list(range(0, 2007, 400)))
+        self.assertEqual(result["downloadedRecords"], 2007)
+        self.peer.reset_observations()
+        self.assertEqual(self.app.sync()["downloadedRecords"], 0)
+        self.assertFalse(any("bulk" in r for r in self.peer.calls))
+
+    def test_bulk_advertisement_must_be_a_boolean(self):
+        self.peer.publish([record(str(n)) for n in range(203)])
+        self.peer.mutate = lambda _, r: r.get("capabilities", {}).update(bulkPagesV1=1)
+        self.app.sync()
+        self.assertFalse(any("bulk" in r for r in self.peer.calls))
+        self.assertEqual([len(r["ids"]) for r in self.peer.calls if r["op"] == "readRecords"], [100, 100, 3])
 
     def test_pagination_and_batches_cover_complete_manifest(self):
         rows = [record(f"synthetic-{number:04d}") for number in range(2007)]

@@ -73,8 +73,10 @@ For the missing Xcode Command Line Tools branch, verify a real fresh macOS accou
 3. Confirm `status --live` reports `text-only-read-only`.
 4. Synchronize. Compare a few known saved records and their source references with the phone.
 5. Confirm the audio catalogue is empty and a direct audio request is rejected.
-6. Change the phone to **Text and audio**, reopen access, and synchronize again.
-7. Download one selected recording. Verify its hash, duration, availability, and timeline mapping.
+6. In a test library with authorized synthetic recordings, change the phone to **Text and audio**, reopen access and run `sync`. Verify the preview shows missing files and estimated additional bytes and time, or explicitly reports unavailable estimates. Check that cancelling leaves the previous archive intact.
+7. Choose on-demand sync. Verify the text and catalogue arrive without audio downloads. Download one selected recording and verify its hash, duration and timeline mapping.
+8. With other files still missing, run `sync` again. Confirm the default choice downloads the remaining audio and reuses the verified file. Check that the next unchanged sync needs no audio choice.
+9. Repeat with an older skill and a newer phone, then a newer skill and an older phone. Verify read-only scope enforcement, successful legacy transfer and separate text and audio outcomes where supported.
 
 On Windows, confirm that `pair-window` opens a separate local console, password entry is not echoed, and the agent receives only `awaiting_local_password_input` while waiting. That state does not prove successful pairing. Check successful authentication afterward with `status --live`, and confirm the saved secret belongs to the current user's Credential Manager rather than the JSON profile. On Mac, verify the corresponding local prompt and Keychain behavior. Keep actual secrets out of test notes and screenshots.
 

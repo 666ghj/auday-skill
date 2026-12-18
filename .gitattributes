@@ -3,6 +3,7 @@
 *.sh text eol=lf
 *.swift text eol=lf
 *.md text eol=lf
+references/roles/catalog.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 docs/assets/auday-banner.png filter=lfs diff=lfs merge=lfs -text

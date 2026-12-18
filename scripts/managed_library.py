@@ -14,6 +14,7 @@ import sqlite3
 import string
 import unicodedata
 import tempfile
+import time
 import uuid
 
 from library_export import literal_block, record_day
@@ -290,7 +291,7 @@ def _retire_pending(root):
     os.replace(_path(root, ".pending"), target)
 
 
-def _apply_pending(root):
+def _apply_pending(root, publishing=None):
     pending = _path(root, ".pending")
     plan_path = _path(root, ".pending/plan.json")
     if not pending.exists():
@@ -308,9 +309,25 @@ def _apply_pending(root):
     manifest = _validate_manifest(plan.get("manifest"))
     transaction = plan["transaction"]
     committed = _load_manifest(root) == manifest
+
+    completed = 0
+    changes = len(plan["writes"]) + len(plan["removes"])
+    # Count validation, application, final hash checks and staged-file cleanup.
+    total = changes + (0 if committed else changes + len(manifest["files"])) + len(plan["writes"])
+
+    def tracked(items):
+        nonlocal completed
+        # A callback can report ongoing work before each file. It receives no
+        # paths or contents, and never splits a preserve-and-replace operation.
+        for item in items:
+            if publishing:
+                publishing(completed, total)
+            yield item
+            completed += 1
+
     # Validate every staged byte before changing the first live file. Once the
     # commit marker is published, cleanup itself may safely resume without them.
-    for relative, change in plan["writes"].items():
+    for relative, change in tracked(plan["writes"].items()):
         if (not _managed_path(relative) or not isinstance(change, dict)
                 or not re.fullmatch(r"[0-9]+", str(change.get("stage", "")))
                 or relative not in manifest["files"]
@@ -320,10 +337,10 @@ def _apply_pending(root):
         stage = _path(root, ".pending/" + change["stage"])
         if not committed and _digest_file(stage) != manifest["files"][relative]:
             raise ValueError("library_staging_hash_mismatch")
-    for relative, previous in plan["removes"].items():
+    for relative, previous in tracked(plan["removes"].items()):
         if not _managed_path(relative) or relative in manifest["files"] or not HEX.fullmatch(str(previous)):
             raise ValueError("invalid_library_transaction")
-    for relative, change in (plan["writes"] if not committed else {}).items():
+    for relative, change in tracked((plan["writes"] if not committed else {}).items()):
         target = _path(root, relative)
         actual = _digest_file(target)
         wanted = manifest["files"][relative]
@@ -334,20 +351,20 @@ def _apply_pending(root):
             _preserve(root, relative, category, transaction, actual)
         stage = _path(root, ".pending/" + change["stage"])
         _atomic_bytes(target, stage.read_bytes())
-    for relative in (plan["removes"] if not committed else {}):
+    for relative in tracked(plan["removes"] if not committed else {}):
         source = _path(root, relative)
         actual = _digest_file(source)
         if actual is not None:
             _preserve(root, relative, "archive", transaction, actual)
     # The marker is last. A failed earlier step leaves the durable plan intact.
     if not committed:
-        for relative, digest in manifest["files"].items():
+        for relative, digest in tracked(manifest["files"].items()):
             if _digest_file(_path(root, relative)) != digest:
                 raise ValueError("library_files_changed_during_update")
         _atomic_bytes(_path(root, "manifest.json"), _json(manifest))
     # Delete only the files described by our validated plan, never arbitrary
     # extra files in the reserved transaction directory.
-    for stage in {change["stage"] for change in plan["writes"].values()}:
+    for stage in tracked({change["stage"] for change in plan["writes"].values()}):
         _path(root, ".pending/" + stage).unlink(missing_ok=True)
     plan_path.unlink()
     if not any(pending.iterdir()):
@@ -357,7 +374,41 @@ def _apply_pending(root):
     return True
 
 
-def maintain_library(database, destination, language=None, progress=None):
+def _publish_with_audio(root, publishing, download):
+    """Only the durable file plan runs off-thread. The owner retains both
+    locks, SQLite, the lease and all network I/O until both operations end."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Lock
+
+    latest = (None, None)
+    lock = Lock()
+
+    def observe(done, total):
+        nonlocal latest
+        with lock:
+            latest = (done, total)
+
+    def publish():
+        _apply_pending(root, observe)
+        return time.perf_counter()
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="auday-files") as worker:
+        publication = worker.submit(publish)
+        start = time.perf_counter()
+        download()
+        audio_end = time.perf_counter()
+        while not publication.done():
+            wait([publication], timeout=1)
+            if publishing and not publication.done():
+                with lock:
+                    counts = latest
+                publishing(*counts)
+        files_end = publication.result()
+    return {"overlapSeconds": max(0, min(audio_end, files_end) - start),
+            "audioWait": max(0, audio_end - max(start, files_end))}
+
+
+def maintain_library(database, destination, language=None, progress=None, *, publishing=None, download=None):
     """Refresh a durable file view offline; return separate file-library status.
 
     Call this after the SQLite sync commits, or alone to migrate an existing
@@ -385,10 +436,10 @@ def maintain_library(database, destination, language=None, progress=None):
             # that incomplete plan and rebuild from the current SQLite copy.
             _retire_pending(root)
             recovered = True
-        return _maintain_locked(database, root, language, progress, recovered)
+        return _maintain_locked(database, root, language, progress, recovered, publishing, download)
 
 
-def _maintain_locked(database, root, language, progress, recovered):
+def _maintain_locked(database, root, language, progress, recovered, publishing, download):
     previous = _load_manifest(root)
     language = language or (previous.get("language", "en") if previous else "en")
     old_files = previous["files"] if previous else {}
@@ -451,6 +502,8 @@ def _maintain_locked(database, root, language, progress, recovered):
         groups = []
         updated_groups = 0
         for (day, kind), entries in sorted(group_entries.items()):
+            if publishing:
+                publishing()
             relative = f"records/{day}/{kind}/index.md"
             if stage(relative, _group_index(day, kind, entries, language)):
                 updated_groups += 1
@@ -467,6 +520,7 @@ def _maintain_locked(database, root, language, progress, recovered):
             "recordCount": total, "structuredPayloadIncluded": True, "audioFilesIncluded": False,
             "records": records, "files": files, "groups": groups, "groupCount": len(groups),
         }
+        parallel = {}
         if not writes and not removes and previous == manifest:
             pending.rmdir()
         else:
@@ -475,7 +529,13 @@ def _maintain_locked(database, root, language, progress, recovered):
             plan = {"schemaVersion": SCHEMA_VERSION, "transaction": transaction,
                     "manifest": manifest, "writes": writes, "removes": removes}
             _atomic_bytes(_path(root, ".pending/plan.json"), _json(plan))
-            _apply_pending(root)
+            if download is None:
+                _apply_pending(root, publishing)
+            else:
+                # The frozen plan contains everything required for publication.
+                # End the read transaction before audio updates the assets table.
+                connection.rollback()
+                parallel = _publish_with_audio(root, publishing, download)
         # User space is deliberately not included in the managed manifest.
         notes = _path(root, "notes")
         if not notes.exists():
@@ -489,7 +549,7 @@ def _maintain_locked(database, root, language, progress, recovered):
             "groupCount": len(groups), "updatedGroups": updated_groups,
             "deletedRecords": len(old_ids - {entry["id"] for entry in records}),
             "archivedFiles": len(removes) + archived_revisions, "preservedEdits": conflicts,
-            "recoveredInterruptedUpdate": recovered,
+            "recoveredInterruptedUpdate": recovered, **parallel,
             "snapshot": metadata["snapshot"], "syncedAt": metadata.get("syncedAt"),
         }
     finally:

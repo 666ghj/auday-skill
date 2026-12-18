@@ -89,9 +89,11 @@ Keep keyword search and readable export available. Honor the saved choice instea
 
 ## Connect and obtain useful context
 
-Follow [Connection](connection.md): same Wi-Fi, local-network permission, phone connection page open, and a local password prompt. Keep “skill files installed,” “tools verified,” “phone paired,” and “first sync complete” as separate states.
+Follow [Connection](connection.md): same Wi-Fi, local-network permission, phone connection page open during pairing, and a local password prompt. For background transfers, follow the notice on the phone. Keep “skill files installed,” “tools verified,” “phone paired,” and “first sync complete” as separate states.
 
-After sync, build the semantic index if that capability was selected:
+During the first `sync`, follow [Choose audio for this sync](connection.md#choose-audio-for-this-sync). With **Text and audio**, the default choice downloads all missing recordings after confirmation. Offer on-demand access in the same question. **All text** needs no audio choice. A preview alone leaves the archive unsynchronized. Saving recordings requires no transcription models.
+
+After the text database is saved, build the semantic index if that capability was selected.
 
 ```text
 <auday> index
@@ -142,13 +144,18 @@ Before starting, name the selected capability, download size when known, and pur
 
 An interrupted or failed setup is not ready. Explain the failed stage, preserve the previous working capability, and fix the concrete cause before retrying. The user should not have to infer success from a downloaded file or a running process.
 
-At completion, give a compact capability report in the user's language:
+At the end of the first installation, give one short overview in the user's language. Start with verified installation and host discovery, iPhone pairing, text sync, and the actual recording download status. If pairing or sync still needs user action, give that next step up front.
 
-- Skill installed and discoverable by the host.
-- Keyword retrieval ready to use after the first phone sync.
-- Semantic search verified, deferred, or unavailable with a specific reason.
-- Transcription not installed yet, or the selected route verified with the speaker preference.
-- Phone paired and synced, or the remaining phone/system action.
+Use one line per capability. Distinguish what works now from what needs a first sync, permission, or optional setup.
+
+- Connect and sync text and permitted recordings from iPhone, including incremental updates and on-demand audio.
+- Find discussions by keyword after sync or by meaning. Report whether semantic search was verified, deferred, or unavailable and why.
+- Trace answers to sources, summarize discussions, review decisions, and extract follow-ups.
+- Browse the local library offline and export readable files.
+- Transcribe and analyze audio locally. State whether transcription is installed and which speaker setting was verified.
+- For role analysis, use this exact sentence in Simplified Chinese and localize it in other languages, keeping the number 12. “内置12种角色，从不同视角深入解读上下文。”
+
+Keep roles to that one neutral line. Never recommend a role, list the roles, or prompt for a selection during onboarding. Show role details only on explicit request. Do not repeat the overview on routine syncs or capability updates.
 
 Show useful local output locations separately from progress. The archive defaults to `~/Auday/` on Mac and `%USERPROFILE%\Auday\` on Windows; each phone profile contains its persistent database, readable `library/` files and index. These are disk files the user can browse, not memory-only caches. Runtimes and models stay in the hidden application directory. When the user wants the archive elsewhere, save that location once with `data-root --save` (see [Connection](connection.md#archive-location)); a one-off `--home` does not change later commands. Report the actual `dataRoot` from `status` rather than assuming the default. For an isolated environment use `--home <absolute-data-root>` and, when needed, `--profile <name>`. Both are global options before the command, with `--home` first:
 

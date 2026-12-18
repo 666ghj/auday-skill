@@ -201,3 +201,20 @@ The wire protocol is unchanged from 0.7.0. Phones that do not advertise
 incremental records, snapshot leases or large audio chunks keep their
 fallbacks, covered by the synthetic-peer tests in the Validate run. No
 physical phone was used for this validation.
+
+## Skill 0.9.0 — sync choices and optional roles
+
+The [cross-platform validation run](https://github.com/666ghj/auday-skill/actions/runs/50262359232)
+passed on macOS, Windows x64 and Windows ARM64 at
+`3a963cf9241dfdfa50a8013c9f70d5a5530a902d`. The version commit changes only
+`VERSION` and this record.
+
+On 2026-12-18 a local macOS installation from the 0.9.0 candidate verified
+all 62 file hashes in the installation receipt. The installer and `doctor`
+both reported 0.9.0. The package contained one skill entrypoint and 12 roles
+whose instructions matched the bundled catalog.
+
+The Python 3.12 suite passed 412 tests with 46 skips. The two Swift packages
+passed four tests in total. Synthetic peers exercised audio selection, reuse
+of cached recordings, snapshot changes, interrupted transfers and fallback
+for older phone capabilities. No physical iPhone was used in this check.
