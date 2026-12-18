@@ -64,6 +64,16 @@ Text sync defaults to incremental transfer with a compatible phone. A complete l
 
 Your synchronized SQLite database persists after restarting the computer. Sync also maintains a [local file library](references/library.md), with an index, records organized by date and type, complete source metadata, and a separate `notes/` folder for your own work. Unchanged files are reused; removed sources and edits to managed files are preserved separately. Existing caches can create this library offline with `library`. The [readable export](references/context.md#readable-files) remains available for independent static snapshots.
 
+## Choose a role
+
+Auday includes [12 optional roles](references/roles/README.md) for conversations, emotions, work, and daily life. Ask “Show me the Auday roles” and choose by name or number. You can also ask directly.
+
+> Use the Meeting Editor to review this morning's project meeting. Which decisions were final?
+>
+> Switch to the Promise Tracker. What did I agree to do in that same meeting?
+
+The role instructions are in Chinese. Your agent responds in your language. Browsing the menu needs no phone connection. You can also supply a short excerpt. Say “Exit the role” to return to ordinary search. No separate installation is needed.
+
 ## Requirements
 
 - **Windows:** Windows 10/11 x64 or Windows 11 ARM64, with Windows PowerShell 5.1. Setup detects the native OS architecture and prepares private `uv` 0.13.3, native Python 3.13.16, and matching CPU model runtimes. No pre-installed Python, WSL, MSVC, or GPU is required.

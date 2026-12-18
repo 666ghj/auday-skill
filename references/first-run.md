@@ -102,6 +102,8 @@ After the text database is saved, build the semantic index if that capability wa
 
 Show actual record counts while indexing. A successful synthetic check before pairing does not imply that the user's archive has been indexed. If the phone is not available, finish the selected local setup and explain the single connection step still needed.
 
+At the end of the initial setup, mention the [12 optional roles](roles/README.md) once in the user's language. For example, “想换个角度看看记录？可以说「列出 Auday 的角色」，或「用会议主编复盘今天上午的项目会」。” Continue without requiring a choice. Skip this hint if the user has already chosen a role.
+
 ## Prepare transcription only when needed
 
 A request to summarize existing text usually needs no new transcription. When the user requests re-transcription or audio analysis, inspect the actual spoken language, chip, memory pressure, and disk space. Reuse a suitable verified setup or install one selected route.
