@@ -153,7 +153,7 @@ Use one line per capability. Distinguish what works now from what needs a first 
 - Trace answers to sources, summarize discussions, review decisions, and extract follow-ups.
 - Browse the local library offline and export readable files.
 - Transcribe and analyze audio locally. State whether transcription is installed and which speaker setting was verified.
-- For role analysis, always include the number 12. In Simplified Chinese, use “角色分析｜内置 12 种角色，可按需选择，从不同视角深入解读上下文。” In other languages, localize this line.
+- For role analysis, use this exact sentence in Simplified Chinese and localize it in other languages, keeping the number 12. “内置12种角色，从不同视角深入解读上下文。”
 
 Keep roles to that one neutral line. Never recommend a role, list the roles, or prompt for a selection during onboarding. Show role details only on explicit request. Do not repeat the overview on routine syncs or capability updates.
 
