@@ -102,8 +102,6 @@ After the text database is saved, build the semantic index if that capability wa
 
 Show actual record counts while indexing. A successful synthetic check before pairing does not imply that the user's archive has been indexed. If the phone is not available, finish the selected local setup and explain the single connection step still needed.
 
-At the end of the initial setup, mention the [12 optional roles](roles/README.md) once in the user's language. For example, “想换个角度看看记录？可以说「列出 Auday 的角色」，或「用会议主编复盘今天上午的项目会」。” Continue without requiring a choice. Skip this hint if the user has already chosen a role.
-
 ## Prepare transcription only when needed
 
 A request to summarize existing text usually needs no new transcription. When the user requests re-transcription or audio analysis, inspect the actual spoken language, chip, memory pressure, and disk space. Reuse a suitable verified setup or install one selected route.
@@ -146,13 +144,18 @@ Before starting, name the selected capability, download size when known, and pur
 
 An interrupted or failed setup is not ready. Explain the failed stage, preserve the previous working capability, and fix the concrete cause before retrying. The user should not have to infer success from a downloaded file or a running process.
 
-At completion, give a compact capability report in the user's language:
+At the end of the first installation, give one short overview in the user's language. Start with verified installation and host discovery, iPhone pairing, text sync, and the actual recording download status. If pairing or sync still needs user action, give that next step up front.
 
-- Skill installed and discoverable by the host.
-- Keyword retrieval ready to use after the first phone sync.
-- Semantic search verified, deferred, or unavailable with a specific reason.
-- Transcription not installed yet, or the selected route verified with the speaker preference.
-- Phone pairing and text sync status, any pending choice, and whether recordings were saved, deferred, or partly downloaded.
+Use one line per capability. Distinguish what works now from what needs a first sync, permission, or optional setup.
+
+- Connect and sync text and permitted recordings from iPhone, including incremental updates and on-demand audio.
+- Find discussions by keyword after sync or by meaning. Report whether semantic search was verified, deferred, or unavailable and why.
+- Trace answers to sources, summarize discussions, review decisions, and extract follow-ups.
+- Browse the local library offline and export readable files.
+- Transcribe and analyze audio locally. State whether transcription is installed and which speaker setting was verified.
+- Optionally analyze the same material from different perspectives using roles.
+
+Keep roles to that one neutral line. Never recommend a role, list the roles, or prompt for a selection during onboarding. Show role details only on explicit request. Do not repeat the overview on routine syncs or capability updates.
 
 Show useful local output locations separately from progress. The archive defaults to `~/Auday/` on Mac and `%USERPROFILE%\Auday\` on Windows; each phone profile contains its persistent database, readable `library/` files and index. These are disk files the user can browse, not memory-only caches. Runtimes and models stay in the hidden application directory. When the user wants the archive elsewhere, save that location once with `data-root --save` (see [Connection](connection.md#archive-location)); a one-off `--home` does not change later commands. Report the actual `dataRoot` from `status` rather than assuming the default. For an isolated environment use `--home <absolute-data-root>` and, when needed, `--profile <name>`. Both are global options before the command, with `--home` first:
 
