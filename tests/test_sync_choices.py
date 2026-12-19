@@ -102,6 +102,37 @@ class SyncChoiceTests(unittest.TestCase):
         self.assertEqual(self.peer.calls[-1]["syncResult"], "audioPartial")
         self.assertFalse(self.peer.leases)
 
+    def test_progress_finishes_only_after_the_selected_audio_and_library(self):
+        self.use_task_peer()
+        respond = self.app.transport
+        feedback = io.StringIO()
+
+        def unavailable(request):
+            if request["op"] == "prepareAudio":
+                self.assertNotIn("Synchronization complete", feedback.getvalue())
+                return {"ok": False, "error": "audio_unavailable"}
+            return respond(request)
+
+        with patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", feedback):
+            self.app.transport = unavailable
+            failed = sync_workflow(self.app, audio="all")
+            self.assertFalse(failed["complete"])
+            self.assertEqual(self.peer.calls[-1]["syncResult"], "audioFailed")
+            self.assertNotIn("Synchronization complete", feedback.getvalue())
+            self.assertNotIn("Fetching audio assets: 1/1", feedback.getvalue())
+            self.assertIn("Verified audio: 0/1", feedback.getvalue())
+            self.assertTrue(feedback.getvalue().rstrip().endswith("Synchronization incomplete"))
+
+            self.app.transport = respond
+            feedback.seek(0)
+            feedback.truncate()
+            retried = sync_workflow(self.app, audio="all")
+            self.assertTrue(retried["complete"])
+            self.assertEqual(self.peer.calls[-1]["syncResult"], "allSaved")
+            self.assertIn("Verified audio: 1/1", feedback.getvalue())
+            self.assertEqual(feedback.getvalue().count("Synchronization complete"), 1)
+            self.assertTrue(feedback.getvalue().rstrip().endswith("Synchronization complete"))
+
     def test_background_write_failure_preserves_verified_audio_and_can_recover_offline(self):
         import managed_library
         self.use_task_peer()
@@ -110,8 +141,11 @@ class SyncChoiceTests(unittest.TestCase):
             if (root / ".pending" / "plan.json").exists():
                 raise OSError("synthetic failure")
             return apply(root, *args)
-        with patch.object(managed_library, "_apply_pending", side_effect=fail):
+        with patch.object(managed_library, "_apply_pending", side_effect=fail), \
+                patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", io.StringIO()) as progress:
             result = sync_workflow(self.app, audio="all")
+        self.assertNotIn("Synchronization complete", progress.getvalue())
+        self.assertTrue(progress.getvalue().rstrip().endswith("Synchronization incomplete"))
         self.assertEqual(self.peer.calls[-1]["syncResult"], "filesFailed")
         self.assertEqual(result["audio"]["downloaded"], 1)
         self.assertFalse(result["complete"])

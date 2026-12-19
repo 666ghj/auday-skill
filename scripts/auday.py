@@ -566,6 +566,10 @@ class Auday:
                 result["syncReportSaved"] = False
                 report("Text sync saved; its final summary could not be recorded", force=True)
             result["lastSync"] = last_sync
+            # A prepared sync belongs to sync_workflow, which may still have
+            # audio to fetch after publishing the readable library.
+            if prepared is None and result["libraryStatus"] == "ready":
+                report("Synchronization complete", force=True)
             return result
 
     def _library_progress(self, lease):
@@ -893,7 +897,7 @@ class Auday:
             )
         for path in staged_records:
             path.unlink(missing_ok=True)
-        report("Synchronization complete")
+        report("Text snapshot saved")
         return {
             **meta, **mode_result, "changedRecords": changed, "downloadedRecords": downloaded,
             "reusedRecords": reused, "deletedRecords": len(deleted), "audioDownloaded": False,
@@ -1258,8 +1262,8 @@ class Auday:
                         saved.clear()
                         failed.clear()
                 if not streaming:
-                    for index, identity in enumerate(identities):
-                        report("Fetching audio assets", index, len(identities), "assets")
+                    for identity in identities:
+                        report("Fetching audio assets", len(saved), len(identities), "assets")
                         try:
                             with muted():
                                 saved[identity] = self._audio(identity, lease)
@@ -1284,11 +1288,17 @@ class Auday:
                 record_audio_rate(self, streaming=streaming, source_device_id=metadata.get("sourceDeviceID"),
                                   downloaded_bytes=transferred, seconds=elapsed)
             finished = downloaded + cached + len(failed)
-            report("Fetching audio assets", finished, len(identities), "assets", force=True)
+            # Failed attempts reduce remaining work, but are not verified
+            # copies. A lost stream trailer can follow the last file.
+            complete = stopped is None and not failed
+            if complete or len(saved) < len(identities):
+                report("Verified audio", len(saved), len(identities), "assets", force=True)
+            if not complete:
+                report("Audio transfer incomplete", force=True)
             summary = {
                 "requested": len(identities), "downloaded": downloaded, "cached": cached,
                 "failed": failed, "stopped": stopped, "remaining": len(identities) - finished,
-                "complete": stopped is None and not failed,
+                "complete": complete,
                 "bytesDownloaded": transferred,
                 "seconds": round(elapsed, 3),
                 "transport": "cache" if cached == len(identities) else "stream-v1" if streaming else "chunks",
