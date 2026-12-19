@@ -218,3 +218,21 @@ The Python 3.12 suite passed 412 tests with 46 skips. The two Swift packages
 passed four tests in total. Synthetic peers exercised audio selection, reuse
 of cached recordings, snapshot changes, interrupted transfers and fallback
 for older phone capabilities. No physical iPhone was used in this check.
+
+## Skill 0.9.1 — recording reuse and completion reporting
+
+[Validation](https://github.com/666ghj/auday-skill/actions/runs/50507817564)
+passed on macOS and native Windows x64 and ARM64. Both
+[Windows clean installations](https://github.com/666ghj/auday-skill/actions/runs/50507817591)
+passed. The release commit changes only the version and this record.
+
+On 2026-12-19 the macOS installer, receipt and doctor all reported 0.9.1.
+All 62 installed files matched their source hashes. The installation had
+one skill entrypoint and all 12 optional roles.
+
+Using synthetic data on an iOS Simulator, both transports retried one
+unavailable recording while reusing 74 verified copies. A text-only sync
+withdrew access to all recordings. Restoring access reused all 75 originals.
+The first full-library run transferred 148,973 records and 3,292 recordings.
+The next run transferred no record bodies or audio files. No physical phone
+was used for these checks.
