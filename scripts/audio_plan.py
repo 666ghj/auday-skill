@@ -84,6 +84,72 @@ def record_audio_rate(app, *, streaming, source_device_id, downloaded_bytes, sec
         pass  # A download remains successful even when the timing could not be saved.
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _recording_key(source, asset):
+    # Bind a cache lookup to one phone and one offered recording revision.
+    return _digest([source, asset["id"], asset["contentRevision"], asset.get("sessionID"),
+                    asset.get("fragmentID"), asset.get("regionID"), asset.get("start")])
+
+
+def remember_audio(db, source, assets):
+    """Keep only fingerprints when a text-only snapshot retires the catalogue."""
+    db.execute("DELETE FROM audio_fingerprints")
+    db.executemany(
+        "INSERT INTO audio_fingerprints VALUES(?,?,?)",
+        ((_recording_key(source, asset), asset["sha256"], _digest(asset))
+         for asset in assets if asset.get("preparation") == "on-demand"
+         and _HASH.fullmatch(str(asset.get("contentRevision", "")))
+         and _HASH.fullmatch(str(asset.get("sha256", "")))),
+    )
+
+
+def restore_audio_metadata(app, status, assets):
+    """Reattach preparation metadata only after this phone offers audio again.
+
+    A sidecar alone cannot introduce a recording or declare a cache hit. The
+    preflight and both download paths still verify the actual file bytes.
+    """
+    if not assets or status["access"] != "text-and-audio-read-only":
+        return
+    previous = app.metadata()
+    source = status["sourceDeviceID"]
+    if previous.get("access") != "text-only-read-only" or previous.get("sourceDeviceID") != source:
+        return
+    fingerprints = {key: (digest, body) for key, digest, body in app.db.execute(
+        "SELECT recording,sha256,body_sha256 FROM audio_fingerprints"
+    )}
+    if not fingerprints:
+        return
+    for index, asset in enumerate(assets):
+        if asset.get("preparation") != "on-demand" or "sha256" in asset:
+            continue
+        entry = fingerprints.get(_recording_key(source, asset))
+        if not entry:
+            continue
+        digest, body_hash = entry
+        target, _ = audio_paths(app.root, {**asset, "sha256": digest})
+        if target is None:
+            continue
+        sidecar = target.with_suffix(".asset.json")
+        try:
+            if (sidecar.parent.is_symlink() or sidecar.is_symlink() or not sidecar.is_file()
+                    or sidecar.stat().st_size > 2 * 1024 * 1024):
+                continue
+            old = json.loads(sidecar.read_bytes())
+            if (not isinstance(old, dict) or old.get("sha256") != digest or _digest(old) != body_hash
+                    or old.get("id") != asset["id"] or old.get("contentRevision") != asset["contentRevision"]):
+                continue
+            restored = {**old, **asset}
+            recording, _ = audio_paths(app.root, restored)
+            if recording is not None and not recording.is_symlink() and recording.is_file():
+                assets[index] = restored
+        except (OSError, ValueError, RecursionError):
+            continue
+
+
 def _prepared(app, asset):
     """Use the last prepared hash for the same version of this recording only."""
     revision = asset.get("contentRevision")

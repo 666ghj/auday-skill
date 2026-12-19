@@ -25,7 +25,7 @@ from platform_utils import is_windows, lock_file, unlock_file, secure_directory
 from incremental_sync import body_hash, body_json, bulk_pages, fetch_records
 import data_root
 import audio_stream
-from audio_plan import record_audio_rate
+from audio_plan import record_audio_rate, remember_audio, restore_audio_metadata
 
 HERE = Path(__file__).resolve().parent
 AUDIO_CHUNK_BYTES = 262144
@@ -294,6 +294,9 @@ class Auday:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, kind TEXT, text TEXT, date TEXT, body TEXT);
             CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, body TEXT);
+            CREATE TABLE IF NOT EXISTS audio_fingerprints(
+                recording TEXT PRIMARY KEY, sha256 TEXT NOT NULL, body_sha256 TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS record_fingerprints(
                 id TEXT PRIMARY KEY, wire_sha256 TEXT, wire_size INTEGER, body_sha256 TEXT NOT NULL
@@ -702,6 +705,7 @@ class Auday:
                 or len({row["id"] for row in rows}) != len(rows)):
             raise ValueError("duplicate_or_missing_id")
         self.validate_assets(rows, status.get("capabilities", {}))
+        restore_audio_metadata(self, status, rows)
         return rows
 
     def _cached_assets(self):
@@ -835,6 +839,8 @@ class Auday:
             ):
                 raise ValueError("text_scope_contains_audio_reference")
         self.validate_assets(asset_rows, capabilities)
+        if not catalogue_ready:
+            restore_audio_metadata(self, status, asset_rows)
         # Commit only after the full manifest/projection and all bodies verify.
         # Remove stale query rows, never downloaded files or user-created work.
         before_rows = {row[0]: row for row in self.db.execute("SELECT id,kind,text,date,body FROM records")}
@@ -865,6 +871,12 @@ class Auday:
         ]
         report("Saving local library")
         with self.db:
+            # Scope changes and the active catalogue commit atomically.
+            if status["access"] == "text-and-audio-read-only":
+                self.db.execute("DELETE FROM audio_fingerprints")
+            elif (previous.get("access") == "text-and-audio-read-only"
+                  and previous.get("sourceDeviceID") == status["sourceDeviceID"]):
+                remember_audio(self.db, status["sourceDeviceID"], old_assets.values())
             self.db.executemany("DELETE FROM records WHERE id=?", [(identity,) for identity in deleted])
             self.db.execute("DELETE FROM record_fingerprints WHERE id NOT IN (SELECT id FROM records)")
             for row in record_rows:
