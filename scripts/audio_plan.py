@@ -94,12 +94,18 @@ def _recording_key(source, asset):
                     asset.get("fragmentID"), asset.get("regionID"), asset.get("start")])
 
 
+def _prepared_digest(asset):
+    # The phone can revise its estimate without changing either the snapshot
+    # or the recording. The sidecar retains the estimate at download time.
+    return _digest({key: value for key, value in asset.items() if key != "estimatedBytes"})
+
+
 def remember_audio(db, source, assets):
     """Keep only fingerprints when a text-only snapshot retires the catalogue."""
     db.execute("DELETE FROM audio_fingerprints")
     db.executemany(
         "INSERT INTO audio_fingerprints VALUES(?,?,?)",
-        ((_recording_key(source, asset), asset["sha256"], _digest(asset))
+        ((_recording_key(source, asset), asset["sha256"], _prepared_digest(asset))
          for asset in assets if asset.get("preparation") == "on-demand"
          and _HASH.fullmatch(str(asset.get("contentRevision", "")))
          and _HASH.fullmatch(str(asset.get("sha256", "")))),
@@ -139,9 +145,10 @@ def restore_audio_metadata(app, status, assets):
                     or sidecar.stat().st_size > 2 * 1024 * 1024):
                 continue
             old = json.loads(sidecar.read_bytes())
-            if (not isinstance(old, dict) or old.get("sha256") != digest or _digest(old) != body_hash
+            if (not isinstance(old, dict) or old.get("sha256") != digest or _prepared_digest(old) != body_hash
                     or old.get("id") != asset["id"] or old.get("contentRevision") != asset["contentRevision"]):
                 continue
+            old.pop("estimatedBytes", None)
             restored = {**old, **asset}
             recording, _ = audio_paths(app.root, restored)
             if recording is not None and not recording.is_symlink() and recording.is_file():

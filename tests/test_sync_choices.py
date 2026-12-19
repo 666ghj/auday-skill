@@ -209,6 +209,26 @@ class SyncChoiceTests(unittest.TestCase):
         with patch.object(self.app, "request", side_effect=AssertionError("offline")):
             self.assertTrue(self.app.audio("sample-audio")["cacheHit"])
 
+    def test_changed_byte_estimate_does_not_invalidate_a_second_regrant(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="all")
+        respond = self.app.transport
+
+        def adjusted_estimate(request):
+            reply = respond(request)
+            if request["op"] == "assets" and reply.get("assets"):
+                reply["assets"][0]["estimatedBytes"] += 12
+            return reply
+
+        self.app.transport = adjusted_estimate
+        for _ in range(2):
+            self.text_then_restore_scope()
+            result = sync_workflow(self.app, audio="all")
+            self.assertEqual(result["audioPlan"]["pending"], 0)
+            self.assertEqual(result["audio"]["cached"], 1)
+            self.assertEqual(result["audio"]["downloaded"], 0)
+            self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+
     def test_failed_regrant_keeps_text_only_scope_and_retry_fingerprints(self):
         self.use_task_peer()
         sync_workflow(self.app, audio="all")
