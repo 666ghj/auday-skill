@@ -4,10 +4,12 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -102,6 +104,37 @@ class SyncChoiceTests(unittest.TestCase):
         self.assertEqual(self.peer.calls[-1]["syncResult"], "audioPartial")
         self.assertFalse(self.peer.leases)
 
+    def test_progress_finishes_only_after_the_selected_audio_and_library(self):
+        self.use_task_peer()
+        respond = self.app.transport
+        feedback = io.StringIO()
+
+        def unavailable(request):
+            if request["op"] == "prepareAudio":
+                self.assertNotIn("Synchronization complete", feedback.getvalue())
+                return {"ok": False, "error": "audio_unavailable"}
+            return respond(request)
+
+        with patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", feedback):
+            self.app.transport = unavailable
+            failed = sync_workflow(self.app, audio="all")
+            self.assertFalse(failed["complete"])
+            self.assertEqual(self.peer.calls[-1]["syncResult"], "audioFailed")
+            self.assertNotIn("Synchronization complete", feedback.getvalue())
+            self.assertNotIn("Fetching audio assets: 1/1", feedback.getvalue())
+            self.assertIn("Verified audio: 0/1", feedback.getvalue())
+            self.assertTrue(feedback.getvalue().rstrip().endswith("Synchronization incomplete"))
+
+            self.app.transport = respond
+            feedback.seek(0)
+            feedback.truncate()
+            retried = sync_workflow(self.app, audio="all")
+            self.assertTrue(retried["complete"])
+            self.assertEqual(self.peer.calls[-1]["syncResult"], "allSaved")
+            self.assertIn("Verified audio: 1/1", feedback.getvalue())
+            self.assertEqual(feedback.getvalue().count("Synchronization complete"), 1)
+            self.assertTrue(feedback.getvalue().rstrip().endswith("Synchronization complete"))
+
     def test_background_write_failure_preserves_verified_audio_and_can_recover_offline(self):
         import managed_library
         self.use_task_peer()
@@ -110,8 +143,11 @@ class SyncChoiceTests(unittest.TestCase):
             if (root / ".pending" / "plan.json").exists():
                 raise OSError("synthetic failure")
             return apply(root, *args)
-        with patch.object(managed_library, "_apply_pending", side_effect=fail):
+        with patch.object(managed_library, "_apply_pending", side_effect=fail), \
+                patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", io.StringIO()) as progress:
             result = sync_workflow(self.app, audio="all")
+        self.assertNotIn("Synchronization complete", progress.getvalue())
+        self.assertTrue(progress.getvalue().rstrip().endswith("Synchronization incomplete"))
         self.assertEqual(self.peer.calls[-1]["syncResult"], "filesFailed")
         self.assertEqual(result["audio"]["downloaded"], 1)
         self.assertFalse(result["complete"])
@@ -124,6 +160,117 @@ class SyncChoiceTests(unittest.TestCase):
         sync_workflow(self.app, audio="on-demand")
         self.assertEqual(self.peer.calls[-1]["syncResult"], "catalogueSaved")
         self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+
+    def text_then_restore_scope(self):
+        respond = self.app.transport
+        snapshot = self.peer.snapshot
+
+        def text_only(request):
+            result = respond(request)
+            if request["op"] in ("status", "prepareSnapshot"):
+                result.update(access="text-only-read-only", assetCount=0)
+            if request["op"] == "assets":
+                result.update(assets=[])
+            return result
+
+        self.app.transport = text_only
+        self.peer.snapshot = "b" * 64
+        try:
+            for _ in range(2):
+                result = sync_workflow(self.app, audio="all")
+                self.assertEqual(result["assetCount"], 0)
+                self.assertEqual(self.app.assets()["assets"], [])
+                with self.assertRaisesRegex(ValueError, "audio_access_denied"):
+                    self.app.audio("sample-audio")
+        finally:
+            self.peer.snapshot = snapshot
+            self.app.transport = respond
+        self.peer.calls.clear()
+
+    def test_regrant_reuses_only_verified_audio_from_the_reauthorized_catalogue(self):
+        self.use_task_peer()
+        first = sync_workflow(self.app, audio="all")
+        self.assertEqual(first["audio"]["downloaded"], 1)
+        saved = self.app.audio("sample-audio")
+        self.text_then_restore_scope()
+        with closing(Auday(self.app.root.parent, transport=self.app.transport)) as reopened:
+            result = sync_workflow(reopened)
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["audio"]["cached"], 1)
+            self.assertEqual(result["audio"]["downloaded"], 0)
+            self.assertEqual(reopened.audio("sample-audio")["path"], saved["path"])
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+
+    def test_on_demand_regrant_keeps_verified_audio_available_offline(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="all")
+        self.text_then_restore_scope()
+        sync_workflow(self.app, audio="on-demand")
+        with patch.object(self.app, "request", side_effect=AssertionError("offline")):
+            self.assertTrue(self.app.audio("sample-audio")["cacheHit"])
+
+    def test_changed_byte_estimate_does_not_invalidate_a_second_regrant(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="all")
+        respond = self.app.transport
+
+        def adjusted_estimate(request):
+            reply = respond(request)
+            if request["op"] == "assets" and reply.get("assets"):
+                reply["assets"][0]["estimatedBytes"] += 12
+            return reply
+
+        self.app.transport = adjusted_estimate
+        for _ in range(2):
+            self.text_then_restore_scope()
+            result = sync_workflow(self.app, audio="all")
+            self.assertEqual(result["audioPlan"]["pending"], 0)
+            self.assertEqual(result["audio"]["cached"], 1)
+            self.assertEqual(result["audio"]["downloaded"], 0)
+            self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+
+    def test_failed_regrant_keeps_text_only_scope_and_retry_fingerprints(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="all")
+        self.text_then_restore_scope()
+        fingerprints = self.app.db.execute("SELECT * FROM audio_fingerprints").fetchall()
+        self.assertEqual(len(fingerprints), 1)
+        for field in fingerprints[0]:
+            self.assertRegex(field, r"^[0-9a-f]{64}$")
+        self.app.db.execute("CREATE TEMP TRIGGER fail BEFORE INSERT ON assets "
+                            "BEGIN SELECT RAISE(ABORT, 'synthetic'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            sync_workflow(self.app, audio="all")
+        self.assertEqual(self.app.metadata()["access"], "text-only-read-only")
+        self.assertEqual(self.app.assets()["assets"], [])
+        self.assertEqual(self.app.db.execute("SELECT * FROM audio_fingerprints").fetchall(), fingerprints)
+        self.app.db.execute("DROP TRIGGER fail")
+        self.assertEqual(sync_workflow(self.app, audio="all")["audio"]["cached"], 1)
+        self.assertEqual(self.app.db.execute("SELECT * FROM audio_fingerprints").fetchall(), [])
+
+    def test_regrant_never_counts_changed_or_unverifiable_audio_as_cached(self):
+        self.use_task_peer()
+        sync_workflow(self.app, audio="all")
+        path = Path(self.app.audio("sample-audio")["path"])
+        metadata = path.with_suffix(".asset.json")
+        original = metadata.read_bytes()
+        self.text_then_restore_scope()
+        self.peer.snapshot = "c" * 64
+        self.assertEqual(self.decision()["pending"], 1)
+        self.peer.snapshot = "a" * 64
+        metadata.unlink()
+        self.assertEqual(self.decision()["pending"], 1)
+        altered = json.loads(original)
+        altered["timeline"][0]["fileEnd"] = 3600
+        metadata.write_text(json.dumps(altered), encoding="utf-8")
+        self.assertEqual(self.decision()["pending"], 1)
+        metadata.write_bytes(original)
+        path.write_bytes(b"X" * path.stat().st_size)
+        self.assertEqual(self.decision()["pending"], 1)
+        self.assertFalse(any(c["op"] in ("prepareAudio", "audio") for c in self.peer.calls))
+        result = sync_workflow(self.app, audio="all")
+        self.assertEqual(result["audio"]["downloaded"], 1)
+        self.assertEqual(path.read_bytes(), self.peer.body(self.peer.snapshot))
 
     def test_failed_file_library_does_not_claim_the_whole_job_finished(self):
         self.use_task_peer()

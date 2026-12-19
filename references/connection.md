@@ -128,6 +128,8 @@ For `audio_sync_choice`, follow [Choose audio for this sync](#choose-audio-for-t
 
 ### Search and text refresh
 
+The date selector in Auday for Mac applies to that app's own imports. The Skill maintains a separate snapshot for each phone profile. `search --date YYYY-MM-DD` filters local results. Neither `sync --mode incremental` nor `sync --audio on-demand` limits text by date. To retrieve only selected recordings, page through the existing `assets` catalogue, check recording start times and time zones, then pass the selected IDs to `audio`.
+
 The default keyword search combines whitespace-separated terms with AND and supports substring matching. It is distinct from the [local semantic mode](semantic-search.md), selected with `search --mode semantic` after preparing the local model and index. Keyword results carry `syncedAt`; use `nextOffset` with `--offset` to continue. `--date` matches a record's preserved ISO date, not a reconstructed date in the computer's current time zone. Some derived records lack `start`, so browse by kind or follow their sources.
 
 `sync` defaults to incremental mode. With a phone advertising `incrementalRecords`, it reads a complete lightweight record manifest and downloads only new, changed, or locally damaged bodies in batches. Unchanged verified bodies are reused. Missing source IDs are removed from the searchable SQLite projection only after the entire captured snapshot verifies. Scope is part of snapshot identity; a changed scope revalidates all bodies. Text-only mode returns no audio catalogue and rejects audio requests.
@@ -186,7 +188,7 @@ After choosing all audio, inspect `audio` for the batch result even on a non-zer
 | `audio_access_denied` | Explain the text-only scope; request a phone-side scope change only if audio is needed |
 | Phone offline | Use cached records and downloaded audio, stating the last successful sync time |
 
-The cache is private local data, not project source. Do not commit it or move it into a cloud-synced folder without the user's direction. A scope reduction does not silently delete existing files; offline copies cannot be remotely recalled.
+The cache is private local data. Do not commit it or move it into a cloud-synced folder without the user's direction. After a text-only sync the audio catalogue is empty and audio requests are denied. Previously saved files stay on disk. The Skill keeps local fingerprints so it can recognize unchanged recordings if the same phone shares them again. Reuse requires matching metadata and verified file contents. A missing fingerprint or a changed recording can require another download.
 
 The cache is a persistent SQLite file, with `default` as the normal profile:
 

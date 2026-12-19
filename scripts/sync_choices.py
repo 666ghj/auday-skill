@@ -94,7 +94,10 @@ def _confirmed(app, status, mode, selection, assets=None, plan=None, verified=No
                 result["complete"] = result["libraryStatus"] == "ready"
         if negotiated:
             job["result"] = _job_result(result, selection)
-        return result
+    # Only the outer operation knows the outcome of all selected stages.
+    complete = result.get("complete", result["libraryStatus"] == "ready")
+    report("Synchronization complete" if complete else "Synchronization incomplete", force=True)
+    return result
 
 
 def _sync_all(app, status, mode, assets, plan, verified, *, parallel):

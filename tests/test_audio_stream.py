@@ -205,6 +205,26 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.sent[-1], [{"id": "a", "offset": 0}])
         self.assertEqual(final.read_bytes(), self.phone.bodies["a"])
 
+    def test_failed_assets_are_not_counted_as_verified_and_missing_trailer_cannot_reach_100(self):
+        self.phone.unavailable.add("a")
+        with patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", io.StringIO()) as progress:
+            result = self.app.audio_batch(["missing", "a", "b"])
+        self.assertEqual(result["remaining"], 0)
+        self.assertEqual(len(result["failed"]), 2)
+        self.assertIn("Receiving audio files: 0/3", progress.getvalue())
+        self.assertIn("Verified audio: 1/3", progress.getvalue())
+        self.assertNotIn("100%", progress.getvalue())
+        self.assertNotIn("missing", progress.getvalue())
+
+        self.phone.unavailable.clear()
+        self.done = lambda end: b""
+        with patch.dict(os.environ, {"AUDAY_PROGRESS": "1"}), patch("sys.stderr", io.StringIO()) as progress:
+            interrupted = self.app.audio_batch(["a", "b"])
+        self.assertFalse(interrupted["complete"])
+        self.assertEqual(interrupted["cached"] + interrupted["downloaded"], 2)
+        self.assertNotIn("100%", progress.getvalue())
+        self.assertIn("Audio transfer incomplete", progress.getvalue())
+
     def test_asset_error_and_missing_asset_keep_other_files(self):
         self.phone.unavailable.add("a")
         result = self.app.audio_batch(["a", "no-such", "b"])

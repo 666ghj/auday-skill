@@ -174,7 +174,7 @@ def download(app, metadata, identities, stack, feedback, saved, failed, *, comma
         raise ValueError("invalid_snapshot_lease")
     config = app.config()
     config["profile"] = app.keychain_account
-    report("Receiving audio files", len(saved) + len(failed), len(identities), "assets", force=True)
+    report("Receiving audio files", len(saved), len(identities), "assets", force=True)
     position = 0
     resumed_bytes = 0
     while position < len(pending):
@@ -218,9 +218,8 @@ def download(app, metadata, identities, stack, feedback, saved, failed, *, comma
                             failed.append({"id": item["id"], "error": "audio_hash_mismatch"})
                     position += 1
                     resumed_bytes = 0
-                    done = len(saved) + len(failed)
-                    if done < len(identities):
-                        report("Receiving audio files", done, len(identities), "assets")
+                    if len(saved) + len(failed) < len(identities):
+                        report("Receiving audio files", len(saved), len(identities), "assets")
                     started = time.perf_counter()
                 end = header(reader)
                 check_source(end, snapshot, device)
@@ -247,4 +246,3 @@ def download(app, metadata, identities, stack, feedback, saved, failed, *, comma
             pending[position] = current
             feedback["streamRetries"] = 1
             report("Reconnected to the same phone. Resuming interrupted audio", force=True)
-    report("Audio stream verified", len(saved), len(identities), "assets", force=True)
