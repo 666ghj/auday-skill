@@ -32,11 +32,12 @@ AUDIO_CHUNK_BYTES = 262144
 # Accepted by a phone advertising `largeAudioChunks`. As Base64 it still fits
 # one 2 MiB frame.
 LARGE_AUDIO_CHUNK_BYTES = 1048576
-# One sync waits this long for the phone to finish building its snapshot. Each
-# status poll is an authenticated round trip, so a lost phone or closed page
-# still fails within one request timeout; this only bounds a phone that keeps
-# answering "preparing". Large libraries (tens of thousands of records) take
-# several minutes on the phone.
+# The helper opens a fresh connection per request. A snapshot may take minutes
+# to build, and a single authenticated reply can take longer than discovery.
+LINK_CONNECT_TIMEOUT_SECONDS = 10
+LINK_PROCESS_GRACE_SECONDS = 5
+DEFAULT_REQUEST_TIMEOUT_SECONDS = LINK_CONNECT_TIMEOUT_SECONDS + LINK_PROCESS_GRACE_SECONDS
+SNAPSHOT_REQUEST_TIMEOUT_SECONDS = 60
 SNAPSHOT_PREPARATION_LIMIT_SECONDS = 30 * 60
 SNAPSHOT_PREPARATION_NOTICE_SECONDS = 30
 # Local file publication may run without network traffic for minutes. Only
@@ -86,6 +87,11 @@ CONNECTION_HINTS = {
         "If it is off, enable access and check the current address and port."
         + (" After a Skill update, also check for a macOS Keychain prompt for auday-link. "
            "A timeout alone does not require a new phone password." if sys.platform == "darwin" else "")
+    ),
+    "phone_response_timed_out": (
+        "The secure connection succeeded, but the phone did not finish replying to the snapshot request in time. "
+        "Bring the Auday access page to the foreground and check status --live before retrying. "
+        "The phone may have finished preparing the snapshot."
     ),
     "phone_unreachable": (
         "Bring the Auday access page back to the foreground on iPhone. "
@@ -347,7 +353,7 @@ class Auday:
             atomic_json(self.root / "connection.json", config)
             return {"ok": True, "status": "reconnected", "access": status["access"]}
 
-    def request(self, payload, timeout=15, *, destination=None):
+    def request(self, payload, timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS, *, destination=None, connect_timeout=None):
         if self.snapshot_lease and payload.get("op") in (
             "list", "assets", "read", "recordChunk", "prepareAudio", "audio",
             "recordManifest", "readRecords",
@@ -357,13 +363,13 @@ class Auday:
             payload = {**payload, "lease": self.snapshot_lease["lease"]}
             if payload["op"] in ("list", "assets", "readRecords", "recordManifest", "recordChunk"):
                 try:
-                    return self._request_once(payload, timeout, destination)
+                    return self._request_once(payload, timeout, destination, connect_timeout)
                 except ValueError as error:
                     if (str(error) not in ("connection_closed", "phone_unreachable")
                             or destination is not None or not self.confirm_resume(payload["snapshot"])):
                         raise
                     report("Reconnected to the same snapshot. Retrying the interrupted page", force=True)
-        return self._request_once(payload, timeout, destination)
+        return self._request_once(payload, timeout, destination, connect_timeout)
 
     def confirm_resume(self, snapshot, *, audio=False):
         """One short probe per lease. Never prepare or acquire a replacement snapshot here."""
@@ -380,12 +386,16 @@ class Auday:
                 and reply.get("access") in ("text-only-read-only", "text-and-audio-read-only")
                 and (not audio or reply["access"] == "text-and-audio-read-only"))
 
-    def _request_once(self, payload, timeout, destination):
+    def _request_once(self, payload, timeout, destination, connect_timeout):
         if self.transport:
             result = self.transport(payload)
         else:
-            config = self.config() if destination is None else dict(destination)
-            config.update(profile=self.keychain_account, request=payload, timeout=max(1, timeout - 5))
+            config = dict(self.config() if destination is None else destination)
+            link_timeout = min(timeout, max(1, timeout - LINK_PROCESS_GRACE_SECONDS))
+            config.update(profile=self.keychain_account, request=payload, timeout=link_timeout)
+            if connect_timeout is not None:
+                # Local helper option only. Never add timing fields to the phone request.
+                config["connectTimeout"] = min(connect_timeout, link_timeout)
             if self.link is None:
                 self.link = LinkSession(bridge_command())
             try:
@@ -974,6 +984,16 @@ class Auday:
         started = time.monotonic()
         deadline = started + SNAPSHOT_PREPARATION_LIMIT_SECONDS
         next_notice = started + SNAPSHOT_PREPARATION_NOTICE_SECONDS
+
+        def preparation_request(payload, now):
+            remaining = deadline - now
+            if remaining <= 0:
+                raise ValueError("snapshot_preparation_timed_out")
+            # Only prepare and its polls get the longer reply budget. A timeout
+            # never reissues prepareSnapshot or switches to a different lease.
+            timeout = min(remaining, SNAPSHOT_REQUEST_TIMEOUT_SECONDS + LINK_PROCESS_GRACE_SECONDS)
+            return self.request(payload, timeout=timeout, connect_timeout=LINK_CONNECT_TIMEOUT_SECONDS)
+
         interval = 0.25
         report("Preparing text snapshot on phone")
         request = {"op": "prepareSnapshot", "retry": True}
@@ -982,27 +1002,29 @@ class Auday:
         token = None
         handed_off = False
         try:
-            status = self.request(request)
+            status = preparation_request(request, started)
             if request.get("useSnapshotLease") is True:
                 token = status.get("lease")
                 if not valid_lease_token(token):
                     token = None
                     raise ValueError("invalid_snapshot_lease")
-            while status.get("snapshotState") == "preparing":
+            while True:
                 now = time.monotonic()
                 if now >= deadline:
                     raise ValueError("snapshot_preparation_timed_out")
+                if status.get("snapshotState") != "preparing":
+                    break
                 if now >= next_notice:
                     report("Still preparing text snapshot on phone. Follow its background sync notice or keep the page visible", force=True)
                     next_notice = now + SNAPSHOT_PREPARATION_NOTICE_SECONDS
-                time.sleep(interval)
+                time.sleep(min(interval, deadline - now))
                 # Quick snapshots stay responsive; a build lasting minutes is
                 # polled once a second instead of opening four connections a second.
                 interval = min(1.0, interval * 2)
                 poll = {"op": "status"}
                 if token is not None:
                     poll["lease"] = token
-                status = self.request(poll)
+                status = preparation_request(poll, time.monotonic())
             if status.get("snapshotState") == "failed":
                 raise SnapshotPreparationFailed(status.get("preparationError"))
             if status.get("snapshotState") != "ready":
@@ -1012,6 +1034,11 @@ class Auday:
             report("Text snapshot ready")
             handed_off = True
             return status
+        except ValueError as error:
+            if (str(error) in ("phone_connection_timed_out", "phone_response_timed_out")
+                    and time.monotonic() >= deadline):
+                raise ValueError("snapshot_preparation_timed_out") from None
+            raise
         finally:
             if token is not None and not handed_off:
                 self.release_snapshot_lease(token)

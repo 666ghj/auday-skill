@@ -142,6 +142,8 @@ An unchanged snapshot with verified local bodies and query columns skips the tex
 
 With Skill 0.3.0 and an on-demand companion, enabling access and pairing do not prepare the archive. `status --live` may show `snapshotState: "idle"` and null counts. Run `sync` to request preparation; it waits for that one attempt before reading the snapshot. Large text records are downloaded in verified chunks and reassembled completely. An interrupted transfer can resume on the next sync, while the last complete cache remains usable.
 
+During snapshot preparation, each `prepareSnapshot` request and status poll has up to 60 seconds in total. Discovery and the secure handshake must still finish within the first 10 seconds. The preparation loop stops after 30 minutes. An ordinary `status --live` keeps its 10-second request limit.
+
 With compatible versions, the iPhone connection page shows progress for the current phase. Preparing days, checking saved notes, checking the catalogue, downloading changed text, organizing readable files and sending recordings each have their own totals. A new phase starts its own percentage. Cached audio is excluded. For a single recording the phone can show bytes sent since the accepted resume point. Short phases may pass too quickly to display a count. Older versions can still sync with fewer details. Wait for the desktop result before reporting success, especially if some recordings fail.
 
 Each confirmed sync transfers and verifies one saved-data snapshot, then finishes. New recordings or transcripts arriving while it runs are excluded from that snapshot. The text sync checks source freshness once before committing the snapshot. Later audio downloads do not extend that observation. `sourceSnapshotAt` remains the capture time; `syncedAt` describes the local synchronization. `sourceSnapshotCurrent` is true only when that final check confirms the same device, snapshot, and scope are still current. A failed check, an unknown flag, or a newer snapshot leaves it false. This is not live monitoring after completion.
@@ -170,6 +172,7 @@ After choosing all audio, inspect `audio` for the batch result even on a non-zer
 | --- | --- |
 | `not_paired` or missing OS credential | Start the local pairing prompt |
 | `phone_connection_timed_out` or `phone_unreachable` | Keep access open, verify Wi-Fi and the current port, and reconnect if the manual address is stale |
+| `phone_response_timed_out` | The secure connection succeeded but a snapshot reply was late. Bring the access page to the foreground and check `status --live`. The phone may have finished preparing even though the computer stopped waiting. Keep the current pairing. |
 | `phone_authentication_failed` | The secure handshake failed. Verify the selected phone and existing password locally. Pair again if it changed |
 | `local_network_permission_denied` | Check Local Network permission for the responsible desktop app or helper |
 | `local_network_discovery_failed` or `phone_service_not_found_keep_connection_page_open` | Check the access page and discovery settings. Use a reachable manual address if available |

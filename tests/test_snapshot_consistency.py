@@ -449,6 +449,101 @@ class SnapshotConsistencyTests(unittest.TestCase):
         self.assertEqual(sum(p["op"] == "status" for p in bound), 2)
         self.assertFalse(self.peer.leases)
 
+    def test_slow_snapshot_requests_get_more_time_but_regular_status_and_pages_do_not(self):
+        self.peer.prepare_polls = 2
+        self.app.transport = None
+        calls = []
+
+        def reply(config, timeout):
+            request = config["request"]
+            calls.append((request["op"], config.get("connectTimeout"), config["timeout"], timeout))
+            return json.dumps(self.peer(request))
+
+        with patch.object(self.app, "config", return_value={}), patch.object(self.app, "link") as link, \
+                patch("auday.time.sleep", return_value=None):
+            link.request.side_effect = reply
+            self.assertEqual(self.app.sync()["recordCount"], 1)
+        self.assertEqual(calls[:4], [
+            ("status", None, 10, 15), ("prepareSnapshot", 10, 60, 65),
+            ("status", 10, 60, 65), ("status", 10, 60, 65),
+        ])
+        self.assertTrue(all(call[1:] == (None, 10, 15) for call in calls[4:]))
+        self.assertEqual([p["op"] for p in self.peer.calls].count("prepareSnapshot"), 1)
+        self.assertFalse(self.peer.leases)
+
+    def test_status_poll_is_bounded_by_time_left_after_sleep(self):
+        limit = auday.SNAPSHOT_PREPARATION_LIMIT_SECONDS
+        self.peer.prepare_polls = 1
+        now = [0]
+
+        def near_deadline():
+            now[0] = limit - 12
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        self.peer.after_snapshot_prepare = near_deadline
+        with patch("auday.time.monotonic", side_effect=lambda: now[0]), \
+                patch("auday.time.sleep", side_effect=sleep), \
+                patch.object(self.app, "request", wraps=self.app.request) as requests:
+            status = self.app.prepared_status()
+        self.assertEqual(status["snapshotState"], "ready")
+        self.assertLessEqual(requests.call_args.kwargs.get("timeout", 15), 11.75)
+        self.app.release_snapshot_lease(status["lease"])
+
+    def test_expired_preparation_does_not_poll_again_after_sleep(self):
+        self.peer.prepare_polls = 1
+        now = [0]
+
+        def oversleep(_):
+            now[0] = auday.SNAPSHOT_PREPARATION_LIMIT_SECONDS + 1
+
+        with patch("auday.time.monotonic", side_effect=lambda: now[0]), \
+                patch("auday.time.sleep", side_effect=oversleep):
+            with self.assertRaisesRegex(ValueError, "snapshot_preparation_timed_out"):
+                self.app.sync()
+        self.assertEqual([p["op"] for p in self.peer.calls], ["status", "prepareSnapshot", "releaseSnapshot"])
+        self.assertFalse(self.peer.leases)
+
+    def test_late_poll_cannot_extend_the_preparation_deadline(self):
+        for error in (None, "phone_response_timed_out"):
+            now = [0]
+            self.peer.prepare_polls = 1
+
+            def late(reply, _):
+                if "lease" in reply:
+                    now[0] = auday.SNAPSHOT_PREPARATION_LIMIT_SECONDS
+                    if error:
+                        return {"ok": False, "error": error}
+                return reply
+
+            self.peer.after_status = late
+            with self.subTest(error=error), patch("auday.time.monotonic", side_effect=lambda: now[0]), \
+                    patch("auday.time.sleep", return_value=None):
+                with self.assertRaisesRegex(ValueError, "snapshot_preparation_timed_out"):
+                    self.app.sync()
+                self.assertFalse(self.peer.leases)
+                self.assertEqual(self.app.metadata(), {})
+
+    def test_slow_poll_timeout_releases_the_same_lease_and_preserves_previous_cache(self):
+        self.app.sync()
+        self.peer.snapshot = "b" * 64
+        self.peer.calls.clear()
+        self.peer.prepare_polls = 2
+        self.peer.after_status = lambda reply, _: (
+            {"ok": False, "error": "phone_response_timed_out"} if "lease" in reply else reply
+        )
+        with patch("auday.time.sleep", return_value=None):
+            with self.assertRaisesRegex(ValueError, "phone_response_timed_out") as raised:
+                self.app.sync()
+        payload = auday.error_payload(raised.exception)
+        self.assertIn("status --live", payload["hint"])
+        self.assertEqual([p["op"] for p in self.peer.calls], ["status", "prepareSnapshot", "status", "releaseSnapshot"])
+        self.assertEqual(self.peer.calls[2]["lease"], self.peer.calls[3]["lease"])
+        self.assertFalse(self.peer.leases)
+        self.assertEqual(self.app.metadata()["snapshot"], "a" * 64)
+        self.assertEqual(self.app.read("sample-record")["record"]["text"], "a")
+
     def test_failed_or_timed_out_preparation_releases_pending_lease(self):
         self.peer.fail_preparation = True
         with self.assertRaisesRegex(ValueError, "snapshot_preparation_failed"):

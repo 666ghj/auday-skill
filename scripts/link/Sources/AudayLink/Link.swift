@@ -127,10 +127,20 @@ public func networkFailure(_ error: NWError, discovering: Bool = false) -> Strin
 }
 
 public func call(endpoint: NWEndpoint, password: String, request: [String: Any], peerToPeer: Bool = false,
-                 timeout: TimeInterval = 10) throws -> [String: Any] {
+                 timeout: TimeInterval = 10, connectTimeout: TimeInterval? = nil) throws -> [String: Any] {
     let connection = NWConnection(to: endpoint, using: try linkParameters(password: password, peerToPeer: peerToPeer))
     let queue = DispatchQueue(label: "auday.link.client"); let done = DispatchSemaphore(value: 0)
+    let start = DispatchTime.now()
+    let connectDeadline = start + min(connectTimeout ?? timeout, timeout)
+    let deadline = start + timeout
     let lock = NSLock(); var outcome: Result<[String: Any], Error>?
+    var authenticated = false
+    func beginRequest() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard outcome == nil, !authenticated, DispatchTime.now() < connectDeadline else { return false }
+        authenticated = true
+        return true
+    }
     func finish(_ result: Result<[String: Any], Error>) {
         lock.lock(); defer { lock.unlock() }; if outcome == nil { outcome = result; done.signal() }
     }
@@ -139,6 +149,7 @@ public func call(endpoint: NWEndpoint, password: String, request: [String: Any],
         trace("client state: \(state)")
         switch state {
         case .ready:
+            guard beginRequest() else { return }
             framed.send(request) { error in
                 if let error { finish(.failure(error)); return }
                 framed.receive { result in
@@ -169,6 +180,19 @@ public func call(endpoint: NWEndpoint, password: String, request: [String: Any],
         }
     }
     connection.start(queue: queue)
-    if done.wait(timeout: .now() + timeout) == .timedOut { finish(.failure(LinkError.message("phone_connection_timed_out"))) }
+    // Both deadlines start together. Only an authenticated request can use
+    // the extra time, and a late .ready must not send after a connect timeout.
+    if done.wait(timeout: connectDeadline) == .timedOut {
+        lock.lock()
+        if !authenticated && outcome == nil {
+            outcome = .failure(LinkError.message("phone_connection_timed_out"))
+        }
+        let awaitingReply = outcome == nil
+        lock.unlock()
+        if awaitingReply && done.wait(timeout: deadline) == .timedOut {
+            let code = connectTimeout == nil ? "phone_connection_timed_out" : "phone_response_timed_out"
+            finish(.failure(LinkError.message(code)))
+        }
+    }
     connection.cancel(); lock.lock(); defer { lock.unlock() }; return try outcome!.get()
 }

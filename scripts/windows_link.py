@@ -228,13 +228,20 @@ def request(destination, password, payload, timeout=10, resolved=None, *, stream
         raise LinkError("invalid_request") from None
     if not 0 < len(data) <= MAXIMUM:
         raise LinkError("request_too_large")
-    deadline = time.monotonic() + _timeout(timeout)
+    started = time.monotonic()
+    request_deadline = started + _timeout(timeout)
+    # Address discovery and every attempt at a handshake share the short
+    # budget. Authentication unlocks the rest of the original request budget.
+    connect_deadline = request_deadline
+    split_timeout = "connectTimeout" in destination
+    if split_timeout:
+        connect_deadline = min(request_deadline, started + _timeout(destination["connectTimeout"]))
     context = tls_context(password)
     key = json.dumps([destination.get(name) for name in ("service", "host", "port", "peerToPeer")], default=str)
     # Forget the remembered addresses until one answers again, so no failure
     # can leave a stale address in the session.
     remembered = resolved.pop(key, None) if resolved is not None else None
-    candidates = remembered or endpoint_candidates(destination, deadline)
+    candidates = remembered or endpoint_candidates(destination, connect_deadline)
     while True:
         failure = "phone_unreachable"
         for index, (family, address) in enumerate(candidates):
@@ -246,7 +253,7 @@ def request(destination, password, payload, timeout=10, resolved=None, *, stream
                 # down. Remembered addresses share at most half the time left:
                 # one that has moved may never answer, and the other half must
                 # remain for discovering the phone again.
-                budget = _remaining(deadline)
+                budget = _remaining(connect_deadline)
                 if candidates is remembered:
                     budget = min(2, budget / 2 / (len(candidates) - index))
                 elif index + 1 < len(candidates):
@@ -254,11 +261,13 @@ def request(destination, password, payload, timeout=10, resolved=None, *, stream
                 raw.settimeout(budget)
                 raw.connect(address)
                 connected = True
-                raw.settimeout(min(budget, _remaining(deadline)))
+                raw.settimeout(min(budget, _remaining(connect_deadline)))
                 secured = context.wrap_socket(raw)
                 if secured.version() != "TLSv1.2" or secured.cipher()[0] != CIPHER:
                     raise LinkError("unexpected_tls_parameters")
-                secured.settimeout(_remaining(deadline))
+                if split_timeout:
+                    _remaining(connect_deadline)  # Never send after a late handshake.
+                secured.settimeout(_remaining(request_deadline))
                 sent = True
                 secured.sendall(struct.pack(">I", len(data)) + data)
                 if stream_write is not None:
@@ -269,15 +278,20 @@ def request(destination, password, payload, timeout=10, resolved=None, *, stream
                     while chunk := secured.recv(64 * 1024):
                         stream_write(chunk)
                     return
-                response = receive_frame(secured, deadline)
+                response = receive_frame(secured, request_deadline)
                 response["transport"] = {"tlsVersion": "0x0303", "cipherSuite": "0xccac"}
                 if resolved is not None:
                     # The address that answered goes first next time.
                     resolved[key] = [candidates[index], *candidates[:index], *candidates[index + 1:]]
                 return response
+            except LinkError as error:
+                if sent and split_timeout and str(error) == "phone_connection_timed_out":
+                    raise LinkError("phone_response_timed_out") from None
+                raise
             except OSError as error:
                 if isinstance(error, TimeoutError):
-                    failure = "phone_connection_timed_out"
+                    failure = ("phone_response_timed_out" if sent and split_timeout
+                               else "phone_connection_timed_out")
                 elif connected and not sent and isinstance(error, ssl.SSLError):
                     failure = "phone_authentication_failed"
                 elif connected:
@@ -292,7 +306,7 @@ def request(destination, password, payload, timeout=10, resolved=None, *, stream
         if candidates is not remembered:
             raise LinkError(failure)
         remembered = None
-        candidates = endpoint_candidates(destination, deadline)
+        candidates = endpoint_candidates(destination, connect_deadline)
 
 
 def local_password():
