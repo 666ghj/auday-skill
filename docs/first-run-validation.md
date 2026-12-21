@@ -236,3 +236,21 @@ withdrew access to all recordings. Restoring access reused all 75 originals.
 The first full-library run transferred 148,973 records and 3,292 recordings.
 The next run transferred no record bodies or audio files. No physical phone
 was used for these checks.
+
+## Skill 0.9.2 — slow snapshot replies
+
+The [snapshot fix](https://github.com/666ghj/auday-skill/pull/28) passed
+[validation on macOS and native Windows x64 and ARM64](https://github.com/666ghj/auday-skill/actions/runs/50771243146)
+and [clean installation on both Windows architectures](https://github.com/666ghj/auday-skill/actions/runs/50771242961).
+The release commit changes only `VERSION` and this record.
+
+On 2026-12-21 a separate macOS installation of the release candidate
+verified all 62 file hashes and the 12 optional roles. The installer,
+receipt and `doctor` all reported 0.9.2.
+
+With synthetic data in an iOS Simulator, an injected 11.5-second pause
+reproduced the previous timeout. The patched client saved 58,301 text
+records and 1,340 audio catalogue entries. A second sync downloaded zero
+unchanged records. Loopback tests also verified that stalled handshakes
+still use the short deadline and authenticated reply timeouts preserve
+the previous cache. No physical iPhone was used.
