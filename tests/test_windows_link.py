@@ -171,6 +171,44 @@ class WindowsLinkBoundaries(unittest.TestCase):
                 credentials._target(profile)
 
 
+@unittest.skipUnless(HAS_PSK, "Python 3.13+ with TLS-PSK required")
+class SnapshotTimeoutTests(unittest.TestCase):
+    def commands(self):
+        yield [sys.executable, str(ROOT / "scripts/windows_link.py")]
+        if sys.platform == "darwin" and shutil.which("swift"):
+            from auday import bridge
+            yield [str(bridge())]
+
+    def exchange(self, command, port, password, timeout):
+        config = {"host": "127.0.0.1", "port": port, "password": password,
+                  "request": {"op": "prepareSnapshot"}, "timeout": timeout, "connectTimeout": 0.5}
+        result = subprocess.run([*command, "session"], input=json.dumps(config) + "\n",
+                                text=True, capture_output=True, timeout=5, check=True)
+        return json.loads(result.stdout)
+
+    def test_slow_authenticated_reply_can_outlast_connection_budget(self):
+        for command in self.commands():
+            with self.subTest(helper=Path(command[-1]).name), PythonPeer(generated_password(), delay=0.8) as peer:
+                reply = self.exchange(command, peer.port, peer.password, timeout=3)
+                self.assertTrue(reply["ok"])
+                self.assertEqual(peer.requests, [{"op": "prepareSnapshot"}])
+
+    def test_accepted_request_that_never_answers_is_distinct_from_failed_connection(self):
+        for command in self.commands():
+            with self.subTest(helper=Path(command[-1]).name), PythonPeer(generated_password(), delay=3) as peer:
+                reply = self.exchange(command, peer.port, peer.password, timeout=1)
+                self.assertEqual(reply["error"], "phone_response_timed_out")
+                self.assertEqual(peer.requests, [{"op": "prepareSnapshot"}])
+
+    def test_stalled_handshake_does_not_use_the_long_response_budget(self):
+        for command in self.commands():
+            with self.subTest(helper=Path(command[-1]).name), socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                reply = self.exchange(command, listener.getsockname()[1], generated_password(), timeout=10)
+                self.assertEqual(reply["error"], "phone_connection_timed_out")
+
+
 class StreamContract:
     command = None
 

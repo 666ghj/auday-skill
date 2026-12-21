@@ -211,6 +211,15 @@ class RecordTransferTests(unittest.TestCase):
         self.assertEqual(self.peer.prepare_calls, 1)
         self.assert_old_cache()
 
+    def test_legacy_unleased_preparation_polls_also_allow_slow_responses(self):
+        with patch.object(self.app, "request", wraps=self.app.request) as requests, \
+                patch("auday.time.sleep", return_value=None):
+            self.assertEqual(self.app.prepared_status()["snapshotState"], "ready")
+        calls = requests.call_args_list
+        self.assertEqual([c.args[0]["op"] for c in calls], ["status", "prepareSnapshot", "status", "status"])
+        self.assertEqual([c.kwargs.get("timeout", 15) for c in calls], [15, 65, 65, 65])
+        self.assertTrue(all("lease" not in c.args[0] for c in calls))
+
     def test_preparation_longer_than_two_minutes_completes_with_notices(self):
         # A ~32,000-record phone library took about 253 s to prepare.
         clock = itertools.chain([0, 130, 253], itertools.repeat(253))

@@ -63,7 +63,8 @@ func answer(_ input: [String: Any], secrets: inout [String: String]) throws -> [
     }
     guard let request = input["request"] as? [String: Any] else { throw LinkError.message("missing_request") }
     return try call(endpoint: try endpoint(input), password: password, request: request,
-                    peerToPeer: input["peerToPeer"] as? Bool ?? false, timeout: input["timeout"] as? Double ?? 10)
+                    peerToPeer: input["peerToPeer"] as? Bool ?? false, timeout: input["timeout"] as? Double ?? 10,
+                    connectTimeout: input["connectTimeout"] as? Double)
 }
 
 do {

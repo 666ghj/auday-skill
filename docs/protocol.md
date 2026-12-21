@@ -51,7 +51,15 @@ companions that do not advertise this capability.
 
 ### On-demand snapshots and large records
 
-Skill 0.3.0 supports `capabilities.onDemandSnapshot` and `capabilities.chunkedRecords`. The phone opens its authenticated listener without reading the archive. Pairing and `status` are control operations only. `sync` explicitly sends `prepareSnapshot`, then polls `status` while `snapshotState` is `preparing`. The other states are `idle`, `ready`, and `failed`. One sync starts at most one preparation attempt and has a bounded 120-second polling window, with individual request timeouts. A failure needs a new explicit sync/retry; polling cannot create a retry loop.
+Skill 0.3.0 introduced support for `capabilities.onDemandSnapshot` and `capabilities.chunkedRecords`. The phone opens its authenticated listener without reading the archive. Pairing and `status` are control operations only. `sync` explicitly sends `prepareSnapshot`, then polls `status` while `snapshotState` is `preparing`. The other states are `idle`, `ready`, and `failed`. One sync starts at most one preparation attempt. A failure needs a new explicit sync.
+
+The desktop bounds preparation at 30 minutes. Each `prepareSnapshot` and each
+preparation poll gets up to 60 seconds, including at most 10 seconds for
+discovery, connection and authentication. These limits are local to the
+desktop helper. The phone receives the same request fields as before.
+An authenticated reply timeout (`phone_response_timed_out`) ends this sync
+without issuing another preparation request. The phone can still complete
+its work. A separate `status --live` keeps the ordinary 10-second limit.
 
 The phone coalesces concurrent preparation requests. Source changes mark the existing snapshot non-current and do not automatically read the archive. A later explicit sync refreshes it. Closing access cancels preparation, revokes the snapshot and closes clients. A preparation failure leaves the connection available so the desktop can inspect status or request a retry.
 
